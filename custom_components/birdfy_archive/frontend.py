@@ -36,6 +36,7 @@ async def async_setup_frontend(hass):
     vol.Optional("date", default=""): str,
     vol.Optional("species", default=""): str,
     vol.Optional("camera", default=""): str,
+    vol.Optional("motion", default=True): bool,
     vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
     vol.Optional("limit", default=24): vol.All(int, vol.Range(min=1, max=160)),
 })
@@ -50,7 +51,7 @@ async def ws_media_index(hass, connection, message):
     try:
         result = await archive.async_media_index(
             message["kind"], message["month"], message["date"], message["species"],
-            message["offset"], message["limit"], message["camera"]
+            message["offset"], message["limit"], message["camera"], message["motion"]
         )
     except OSError:
         connection.send_error(message["id"], "storage_unavailable", "Archive storage unavailable")

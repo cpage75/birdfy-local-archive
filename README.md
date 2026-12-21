@@ -14,6 +14,7 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 - **Import earlier visits.** On setup, choose to import older visits from your Birdfy account: all available history, or a set number of days.
 - **Statistics.** Visits, species, active days and photos for this month, last month, today and all time, with a species breakdown and your Birdfy species collection with first-seen dates. With more than one camera, every figure is also available per camera.
 - **Local photos and videos.** Photos are saved automatically; videos are optional. Each has its own retention period, storage limit and storage location, including a network share.
+- **Motion events (optional).** Also save the photos and videos of events where Birdfy saw motion but identified no bird. They appear in the gallery under **Motion** and never count toward visit statistics.
 - **Dashboard cards.** Latest visitor, monthly recap and a media gallery, all with visual editors. No YAML needed.
 
 ## Requirements
@@ -53,7 +54,7 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 |---|---|
 | **Birdfy Latest Visitor** | The latest photo, species, visit time and feeder battery. Small, medium or large; tap for full size. |
 | **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity and a species breakdown. Choose this month, last month, all history, a past month or your Birdfy species collection. |
-| **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Tap to view full size; videos play muted at first. |
+| **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** in the species filter, and the card can hide them. Tap to view full size; videos play muted at first. |
 
 <p>
   <img src="docs/latest-card.png" alt="Latest visitor card" width="300">
@@ -82,6 +83,7 @@ type: custom:birdfy-archive-media-card
 media_type: both
 thumbnail_size: medium
 rows_per_page: 2
+show_motion: true
 ```
 
 The recap and gallery cards also accept `camera`, set to a camera ID from the archive sensor's `cameras` attribute. The visual editor fills this in for you.
@@ -93,8 +95,9 @@ The recap and gallery cards also accept `camera`, set to a camera ID from the ar
 | Setting | Default |
 |---|---|
 | Photo storage | Home Assistant local media |
-| Keep photos for | Forever |
-| Maximum photo storage | No limit |
+| Keep photos for | 90 days |
+| Maximum photo storage | 5 GB |
+| Save motion events | Off |
 | Save videos | Off |
 | Video storage | Home Assistant local media |
 | Keep videos for | 30 days |
@@ -102,7 +105,7 @@ The recap and gallery cards also accept `camera`, set to a camera ID from the ar
 | Import earlier visits | On |
 | History range | All available |
 
-The settings screens show how much storage is in use. Pick a suggested value or enter your own. When a limit is reached, the oldest media is removed first. Your visit history and statistics are always kept, even after the media is removed, and removed media is not downloaded again.
+The settings screens show how much storage is in use. Pick a suggested value, **Keep forever** or **No storage limit**, or enter your own. When a limit is reached, the oldest media is removed first. Your visit history and statistics are always kept, even after the media is removed, and removed media is not downloaded again.
 
 ## Storing media on a network share
 
@@ -127,6 +130,7 @@ Include these in your backups.
 - **New visits** come from ha-birdfy every two minutes. After a restart or reconnection, and every six hours, the archive also asks Birdfy for any visits newer than the newest one it has, so visits missed while offline are recovered.
 - **The history import** pages through your Birdfy event history in the background, and resumes after a restart.
 - **Downloads** are paced, with larger batches while an import is catching up. Downloads stop when less than 1 GB of free space remains.
+- **Motion events.** With **Save motion events** on, events where Birdfy identified no bird are saved with their photos and, if video saving is on, their videos, using the same retention and storage limits as visits. They are kept out of every visit, species and per-camera statistic; the archive sensor reports them separately as `motion_events`. Turning the setting on also reads the history import range once more to find past motion events; visits already saved are not duplicated. If Birdfy identifies a bird later, the event becomes a normal visit.
 - **Unavailable media.** Birdfy removes old media from its cloud over time, so older photos and videos can only be saved while Birdfy still serves them. When Birdfy refuses a visit's media five times in a row, the archive stops requesting it. Timeouts, rate limiting and storage problems are retried. A video larger than the whole video storage limit is skipped.
 - **Cameras** are identified by a short ID derived from the serial number, so serial numbers never appear in entity attributes or on the cards. Camera names come from ha-birdfy and are remembered while it is offline. The per-camera and month-by-month statistics are not written to the recorder database, to keep it small.
 - **Birdfy's own totals.** The recap also shows Birdfy's account species collection. These cloud figures are kept separate from the visits counted locally.

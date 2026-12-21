@@ -78,7 +78,7 @@ class BirdfyArchiveRecap extends HTMLElement {
 
 class BirdfyArchiveMediaCard extends HTMLElement {
   static getConfigElement(){const editor=document.createElement("birdfy-archive-card-editor");editor.kind="gallery";return editor;}
-  static getStubConfig(hass){return {entity:archiveEntity(hass),title:"Bird gallery",media_type:"both",rows_per_page:2,thumbnail_size:"medium",show_species_filter:true,show_storage:true};}
+  static getStubConfig(hass){return {entity:archiveEntity(hass),title:"Bird gallery",media_type:"both",rows_per_page:2,thumbnail_size:"medium",show_species_filter:true,show_motion:true,show_storage:true};}
   constructor(){
     super();
     this.attachShadow({mode:"open"});
@@ -199,7 +199,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.updateTotals();
     this.q(".status").textContent="Loading gallery…";
     try{
-      const result=await this._hass.callWS({type:"birdfy_archive/media_index",kind:this.mode,...this.filters,offset:this.page*this.pageSize,limit:this.pageSize});
+      const result=await this._hass.callWS({type:"birdfy_archive/media_index",kind:this.mode,...this.filters,motion:this.config.show_motion!==false,offset:this.page*this.pageSize,limit:this.pageSize});
       if(generation!==this.generation)return false;
       this.total=result.total;
       const lastPage=Math.max(0,Math.ceil(this.total/this.pageSize)-1);
@@ -336,7 +336,7 @@ class BirdfyArchiveCardEditor extends HTMLElement {
     const checkbox=(name,label)=>'<label class="check"><input type="checkbox" name="'+name+'">'+label+'</label>';
     this.shadowRoot.innerHTML='<style>:host{display:block}form{display:grid;gap:14px;padding:8px 0}label{display:grid;gap:6px;font-size:14px;color:var(--primary-text-color)}input,select{font:inherit;color:var(--primary-text-color);background:var(--secondary-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:10px;box-sizing:border-box;width:100%}.check{display:flex;align-items:center;gap:10px}.check input{width:20px;height:20px;accent-color:var(--primary-color)}</style><form><label>Card title<input name="title" type="text"></label><label>'+ (isLatest?"Feeder photo":"Archive")+'<select name="entity">'+options+'</select></label>'+
       cameraField+(isLatest?select("image_size","Card size",[["small","Small"],["medium","Medium"],["large","Large"]])+checkbox("show_battery","Show feeder battery"):type==="recap"?select("stats_layout","Statistics layout",[["1x4","1 column × 4 rows"],["2x2","2 columns × 2 rows"],["4x1","4 columns × 1 row"]])+select("period","Default recap period",[["current_month","This month"],["previous_month","Last month"],["all_time","All archived history"],["cloud_species","Birdfy species collection"]])+checkbox("show_today","Show today’s visits")+checkbox("show_species","Show species chart"):
-      select("media_type","Show",[["both","Photos and videos"],["photo","Photos only"],["video","Videos only"]])+select("thumbnail_size","Thumbnail size",[["small","Small"],["medium","Medium"],["large","Large"]])+select("rows_per_page","Rows per page",[[1,"1 row"],[2,"2 rows"],[3,"3 rows"],[4,"4 rows"],[6,"6 rows"],[8,"8 rows"]])+checkbox("show_species_filter","Show species filter")+checkbox("show_storage","Show storage usage"))+'</form>';
+      select("media_type","Show",[["both","Photos and videos"],["photo","Photos only"],["video","Videos only"]])+select("thumbnail_size","Thumbnail size",[["small","Small"],["medium","Medium"],["large","Large"]])+select("rows_per_page","Rows per page",[[1,"1 row"],[2,"2 rows"],[3,"3 rows"],[4,"4 rows"],[6,"6 rows"],[8,"8 rows"]])+checkbox("show_species_filter","Show species filter")+checkbox("show_motion","Show motion events")+checkbox("show_storage","Show storage usage"))+'</form>';
     for(const input of this.shadowRoot.querySelectorAll("input,select")){
       if(input.type==="checkbox")input.checked=values[input.name]!==false;
       else input.value=String(values[input.name]??"");

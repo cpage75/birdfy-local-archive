@@ -50,6 +50,8 @@ def _schema(settings, kind, mounts):
     size = settings[f"{kind}_storage_limit_gib"]
     mount = settings[f"{kind}_media_mount"]
     fields = {}
+    if kind == "photo":
+        fields[vol.Required("save_motion", default=settings["save_motion"])] = selector.BooleanSelector()
     if kind == "video":
         fields[vol.Required("save_videos", default=settings["save_videos"])] = selector.BooleanSelector()
     fields.update({
