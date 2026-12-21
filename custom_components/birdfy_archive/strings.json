@@ -1,0 +1,114 @@
+{
+  "title": "Birdfy Local Archive",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Photo archive",
+        "description": "Choose where photos will be kept and how long to save them. Your bird visit history is always retained.",
+        "data": {
+          "photo_media_mount": "Save photos to",
+          "photo_retention_days": "Keep photos for",
+          "photo_storage_limit_gib": "Maximum photo storage"
+        },
+        "data_description": {
+          "photo_media_mount": "Use Home Assistant storage or a media drive connected in Settings › System › Storage.",
+          "photo_retention_days": "Choose Keep forever or a number of days. Enter a custom number if desired.",
+          "photo_storage_limit_gib": "Choose No storage limit or a size. Older photos are removed first when the limit is reached."
+        }
+      },
+      "videos": {
+        "title": "Video archive",
+        "description": "Choose whether to save videos. You can change these choices anytime.",
+        "data": {
+          "save_videos": "Save visit videos",
+          "video_media_mount": "Save videos to",
+          "video_retention_days": "Keep videos for",
+          "video_storage_limit_gib": "Maximum video storage"
+        },
+        "data_description": {
+          "save_videos": "Save available bird visit clips automatically.",
+          "video_media_mount": "Choose where videos are saved. Add a NAS in Settings › System › Storage to see it here.",
+          "video_retention_days": "Older clips are removed after this many days. Choose Keep forever to keep them indefinitely.",
+          "video_storage_limit_gib": "Choose the amount of space videos can use. Older clips are removed first."
+        }
+      },
+      "history": {
+        "title": "Import earlier bird visits",
+        "description": "Import available visits and media from your connected Birdfy feeder. Choose how far back to look, or turn off history import to start collecting only new visits. Existing archives are preserved, and your photo and video retention limits still apply.",
+        "data": {
+          "import_history": "Import previous visits",
+          "history_days": "How far back to import"
+        },
+        "data_description": {
+          "import_history": "Enable to import earlier visits automatically. Turn off to collect new visits only.",
+          "history_days": "Applies only when history import is enabled. Birdfy may have fewer records or media than this range."
+        }
+      }
+    },
+    "error": {
+      "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options."
+    },
+    "abort": {
+      "already_configured": "Birdfy Local Archive is already configured.",
+      "invalid_mount": "The existing storage mount name is invalid."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Birdfy Archive",
+        "description": "Photos: {photos} saved · {photo_size}\n\nVideos: {videos} saved · {video_size}\n\nChoose the archive you want to manage.",
+        "menu_options": {
+          "photos": "Photo storage and retention",
+          "videos": "Video storage and retention",
+          "history": "History import"
+        }
+      },
+      "photos": {
+        "title": "Photo archive",
+        "description": "{photos} photos saved · {photo_size} currently used.\n\nChanging the storage location requires copying existing photos to the new location.",
+        "data": {
+          "photo_media_mount": "Save photos to",
+          "photo_retention_days": "Keep photos for",
+          "photo_storage_limit_gib": "Maximum photo storage"
+        },
+        "data_description": {
+          "photo_media_mount": "Use Home Assistant storage or a media drive connected in Settings › System › Storage.",
+          "photo_retention_days": "Choose Keep forever or a number of days. Enter a custom number if desired.",
+          "photo_storage_limit_gib": "Choose No storage limit or a size. Older photos are removed first when the limit is reached."
+        }
+      },
+      "videos": {
+        "title": "Video archive",
+        "description": "{videos} videos saved · {video_size} currently used.\n\nChanging the storage location requires copying existing clips to the new location.",
+        "data": {
+          "save_videos": "Save visit videos",
+          "video_media_mount": "Save videos to",
+          "video_retention_days": "Keep videos for",
+          "video_storage_limit_gib": "Maximum video storage"
+        },
+        "data_description": {
+          "save_videos": "Save available bird visit clips automatically.",
+          "video_media_mount": "Choose where videos are saved. Add a NAS in Settings › System › Storage to see it here.",
+          "video_retention_days": "Older clips are removed after this many days. Choose Keep forever to keep them indefinitely.",
+          "video_storage_limit_gib": "Choose the amount of space videos can use. Older clips are removed first."
+        }
+      },
+      "history": {
+        "title": "Import earlier bird visits",
+        "description": "Import available visits and media from your connected Birdfy feeder. Choose how far back to look, or turn off history import to start collecting only new visits. Existing archives are preserved, and your photo and video retention limits still apply.",
+        "data": {
+          "import_history": "Import previous visits",
+          "history_days": "How far back to import"
+        },
+        "data_description": {
+          "import_history": "Enable to import earlier visits automatically. Turn off to collect new visits only.",
+          "history_days": "Applies only when history import is enabled. Birdfy may have fewer records or media than this range."
+        }
+      }
+    },
+    "error": {
+      "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options."
+    }
+  }
+}

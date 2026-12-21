@@ -1,0 +1,8 @@
+type: custom:birdfy-archive-media-card
+title: Video gallery
+media_type: video
+rows_per_page: 2
+thumbnail_size: medium
+show_species_filter: true
+show_storage: true
+

@@ -1,0 +1,13 @@
+# Private development notes (local installation details)
+HANDOFF.md
+
+# Legacy material, not part of the distribution
+www/
+packages/
+
+__pycache__/
+*.pyc
+*.zip
+
+# Private drafts (not part of the distribution)
+drafts/

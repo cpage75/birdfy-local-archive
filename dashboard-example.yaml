@@ -1,0 +1,30 @@
+type: sections
+title: Birds
+path: birds
+icon: mdi:bird
+max_columns: 3
+sections:
+  - type: grid
+    column_span: 1
+    cards:
+      - type: custom:birdfy-archive-latest
+        title: Latest visitor
+        image_size: medium
+  - type: grid
+    column_span: 2
+    cards:
+      - type: custom:birdfy-archive-recap
+        title: Bird visits
+        show_today: true
+        show_species: true
+  - type: grid
+    column_span: 3
+    cards:
+      - type: custom:birdfy-archive-media-card
+        title: Bird gallery
+        media_type: both
+        rows_per_page: 2
+        thumbnail_size: medium
+        show_species_filter: true
+        show_storage: true
+

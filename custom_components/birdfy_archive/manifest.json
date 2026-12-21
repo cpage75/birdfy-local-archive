@@ -1,0 +1,21 @@
+{
+  "domain": "birdfy_archive",
+  "name": "Birdfy Local Archive",
+  "after_dependencies": [
+    "frontend"
+  ],
+  "codeowners": [
+    "@cpage75"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "birdfy_connect"
+  ],
+  "documentation": "https://github.com/cpage75/birdfy-local-archive",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/cpage75/birdfy-local-archive/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "1.7.0"
+}

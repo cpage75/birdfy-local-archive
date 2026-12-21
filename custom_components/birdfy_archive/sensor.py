@@ -1,0 +1,926 @@
+"""Track visits and archive all available Birdfy event photos locally."""
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from contextlib import suppress
+from datetime import timedelta
+import hashlib
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+from urllib.parse import urlsplit
+from urllib.parse import quote
+
+from aiohttp import ClientResponseError
+import voluptuous as vol
+from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.start import async_at_started
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import DEFAULTS, DOMAIN
+from .history import (
+    PAGE_SIZE, async_cloud_counts, async_cloud_species, async_event_page,
+    is_bird, media_reference, restore_event,
+)
+
+_LOGGER = logging.getLogger(__name__)
+SOURCE_DOMAIN = "birdfy_connect"
+ARCHIVE = Path("/media/birdfy_archive")
+VIDEO_ARCHIVE = Path("/media/birdfy_archive_videos")
+VIDEO_ENABLED = "input_boolean.birdfy_archive_save_videos"
+VIDEO_DAYS = "input_number.birdfy_archive_video_retention_days"
+VIDEO_LIMIT = "input_number.birdfy_archive_video_storage_gib"
+SCAN_INTERVAL = timedelta(minutes=2)
+PHOTOS_PER_SCAN = 12
+VIDEOS_PER_SCAN = 3
+HISTORY_PAGES_PER_SCAN = 8
+HISTORY_PHOTOS_PER_SCAN = 30
+HISTORY_VIDEOS_PER_SCAN = 6
+MIN_FREE_SPACE = 1024 * 1024 * 1024
+MAX_PHOTO_SIZE = 30 * 1024 * 1024
+# Consecutive attempts, each with freshly requested links, that Birdfy must
+# refuse before a visit's media is treated as permanently unavailable.
+MEDIA_GONE_ATTEMPTS = 5
+CATCH_UP_INTERVAL = timedelta(hours=6)
+CATCH_UP_MAX_PAGES = 20
+PHOTO_EXTENSIONS = {".jpg", ".png", ".webp"}
+VIDEO_EXTENSIONS = {".mp4"}
+PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
+    vol.Optional("photo_media_mount", default=""): vol.Match(r"^(?:[A-Za-z0-9_]+)?$"),
+    vol.Optional("video_media_mount", default=""): vol.Match(r"^(?:[A-Za-z0-9_]+)?$"),
+    vol.Optional("photo_retention_days", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=3650)),
+    vol.Optional("photo_storage_limit_gib", default=0): vol.All(vol.Coerce(float), vol.Range(min=0, max=10000)),
+})
+
+
+def _archive_path(default, mount):
+    return default.parent / mount / default.name if mount else default
+
+
+def _storage_available(root):
+    """Require an actual mount for external targets; never create its mount point."""
+    parent = root.parent
+    if not parent.is_dir() or root.is_symlink() or parent.is_symlink():
+        return False
+    if parent != ARCHIVE.parent:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
+                mounted = any(line.split()[4] == str(parent) for line in mountinfo)
+        except OSError:
+            mounted = parent.is_mount()
+        if not mounted:
+            return False
+    return os.access(parent, os.W_OK)
+
+
+def _require_storage(root):
+    if not _storage_available(root):
+        raise OSError("Archive storage is unavailable")
+
+
+def _storage_free(root):
+    _require_storage(root)
+    return shutil.disk_usage(root.parent).free
+
+
+def _media_id(root):
+    return "media-source://media_source/local/" + quote(str(root.relative_to(ARCHIVE.parent)), safe="/")
+
+
+def _slug(value):
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", value).strip("_")[:70] or "bird"
+
+
+def _species(names):
+    # Birdfy may identify male and female of one species separately.
+    return sorted({
+        re.sub(r"\s*\((male|female)\)$", "", name.strip(), flags=re.I)
+        for name in names
+        if isinstance(name, str) and name.strip().lower() not in {"", "bird", "unknown", "none"}
+    })
+
+
+def _save_photo(root, folder, filename, data):
+    _require_storage(root)
+    if _storage_free(root) < MIN_FREE_SPACE + len(data):
+        raise OSError("Insufficient free archive space")
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / filename
+    if not target.exists():
+        temporary = target.with_suffix(target.suffix + ".tmp")
+        temporary.write_bytes(data)
+        _require_storage(root)
+        temporary.replace(target)
+    return str(target.relative_to(root))
+
+
+def _archive_files(root, extensions):
+    """Enumerate only the companion's dated and hashed media files."""
+    _require_storage(root)
+    return sorted(
+        (path for path in root.glob("*/*/*")
+         if path.suffix in extensions
+         and re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.parent.parent.name)
+         and re.fullmatch(r"\d{6}_[A-Za-z0-9_-]+_[a-f0-9]{12}", path.parent.name)
+         and re.fullmatch(r"[a-f0-9]{16}", path.stem)
+         and path.is_file() and not path.is_symlink()
+         and not path.parent.is_symlink() and not path.parent.parent.is_symlink()),
+        key=lambda path: str(path.relative_to(root)),
+    )
+
+
+def _camera_id(serial):
+    """A short, stable camera ID, so serial numbers never appear in states or cards."""
+    return hashlib.sha256(f"camera:{serial}".encode()).hexdigest()[:10]
+
+
+def _media_index(root, extensions, photo_root, records, month, date, species, offset, limit,
+                 camera="", camera_names=None):
+    """Index actual retained files so expired media is never shown in the gallery."""
+    files = _archive_files(root, extensions)
+    cameras = set()
+    months = set()
+    dates = set()
+    species_options = set()
+    matched = []
+    for path in reversed(files):
+        relative = path.relative_to(root).as_posix()
+        day = path.parent.parent.name
+        record = records.get(relative)
+        if record:
+            cameras.add(record["camera"])
+        if camera and (not record or record["camera"] != camera):
+            continue
+        months.add(day[:7])
+        if month and not day.startswith(month):
+            continue
+        dates.add(day)
+        if date and day != date:
+            continue
+        if record:
+            names = record["species"]
+        else:
+            name = re.sub(r"^\d{6}_|_[a-f0-9]{12}$", "", path.parent.name).replace("_", " ")
+            names = [name if name != "bird" else "Unidentified bird"]
+        species_options.update(names)
+        if species and species not in names:
+            continue
+        matched.append((path, relative, day, names, record))
+    entries = []
+    photo_available = _storage_available(photo_root)
+    for path, relative, day, names, record in matched[offset:offset + limit]:
+        time = path.parent.name[:6]
+        item = {
+            "media_content_id": _media_id(root) + "/" + quote(relative, safe="/"),
+            "species": ", ".join(names),
+            "date": day,
+            "time": time[:2] + ":" + time[2:4],
+        }
+        if record and camera_names:
+            item["camera"] = camera_names.get(record["camera"], "Camera")
+        if path.suffix == ".mp4" and record and photo_available:
+            for reference in record["photos"]:
+                candidate = Path(reference)
+                if candidate.is_absolute() or ".." in candidate.parts:
+                    continue
+                picture = photo_root / candidate
+                if picture.is_file() and not picture.is_symlink():
+                    item["poster_media_content_id"] = _media_id(photo_root) + "/" + quote(reference, safe="/")
+                    break
+        entries.append(item)
+    return {
+        "total": len(matched),
+        "months": sorted(months, reverse=True),
+        "dates": sorted(dates, reverse=True),
+        "species": sorted(species_options),
+        "cameras": sorted(
+            ({"id": cid, "name": (camera_names or {}).get(cid, "Camera")} for cid in cameras),
+            key=lambda item: item["name"].casefold(),
+        ),
+        "items": entries,
+    }
+
+
+def _prune_media(root, extensions, cutoff, limit):
+    """Remove expired media, then oldest files until the configured budget fits."""
+    files = _archive_files(root, extensions)
+    total = 0
+    retained = []
+    for path in files:
+        if cutoff and path.parent.parent.name < cutoff:
+            _require_storage(root)
+            path.unlink()
+        else:
+            size = path.stat().st_size
+            total += size
+            retained.append((path, size))
+    for path, size in retained:
+        if not limit or total <= limit:
+            break
+        _require_storage(root)
+        path.unlink()
+        total -= size
+    return total, len(_archive_files(root, extensions))
+
+
+def _prepare_video_file(root, folder, filename):
+    _require_storage(root)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / filename
+    return target, target.with_suffix(".part")
+
+
+def _write_chunk(root, path, chunk):
+    _require_storage(root)
+    with path.open("ab") as output:
+        output.write(chunk)
+
+
+def _number(hass, entity, default, minimum, maximum):
+    state = hass.states.get(entity)
+    try:
+        return max(minimum, min(maximum, int(float(state.state))))
+    except (AttributeError, TypeError, ValueError):
+        return default
+
+
+def _media_gone(err):
+    """True when Birdfy refused a fresh link: the media has expired or been removed.
+
+    Rate limiting and request timeouts are temporary and are retried.
+    """
+    return (
+        isinstance(err, ClientResponseError)
+        and 400 <= err.status < 500
+        and err.status not in (408, 429)
+    )
+
+
+def _image_extension(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _summary(events, month):
+    selected = [event for event in events.values() if event["day"].startswith(month)]
+    counts = Counter(species for event in selected for species in event["species"])
+    ordered = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+    return {
+        "month": month,
+        "visits": len(selected),
+        "species_count": len(ordered),
+        "species": ordered,
+        "top_species": next(iter(ordered), None),
+        "days_with_visits": len({event["day"] for event in selected}),
+        "photos_saved": sum(len(event.get("photos", {})) for event in selected),
+    }
+
+
+async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
+    """Import a legacy YAML installation after helper states have restored."""
+    async def import_settings(_hass):
+        if hass.config_entries.async_entries(DOMAIN):
+            return
+        settings = {**DEFAULTS, **{key: config[key] for key in DEFAULTS if key in config}}
+        settings["save_videos"] = hass.states.is_state(VIDEO_ENABLED, "on")
+        settings["video_retention_days"] = _number(hass, VIDEO_DAYS, 30, 1, 365)
+        settings["video_storage_limit_gib"] = _number(hass, VIDEO_LIMIT, 5, 1, 100)
+        await hass.config_entries.flow.async_init(DOMAIN, context={"source": "import"}, data=settings)
+
+    async_at_started(hass, import_settings)
+
+
+async def async_setup_entry(hass, entry, async_add_entities):
+    """Set up the same archive sensor from integration options."""
+    settings = {**DEFAULTS, **entry.data, **entry.options}
+    archive = BirdfyArchiveSensor(hass, settings)
+    entry.runtime_data = archive
+    async_add_entities([archive])
+
+
+class BirdfyArchiveSensor(SensorEntity):
+    _attr_name = "Birdfy Local Monthly Recap"
+    _attr_unique_id = "birdfy_local_monthly_recap"
+    _attr_icon = "mdi:bird"
+    _attr_should_poll = False
+    _attr_native_unit_of_measurement = "visits"
+    # Large, derived attributes: the cards read them live; the database does not need copies.
+    _unrecorded_attributes = frozenset({"cameras", "monthly_history", "cloud_species"})
+
+    def __init__(self, hass, config):
+        self._hass = hass
+        self._store = Store(hass, 1, "birdfy_archive.history")
+        self._data = {"started": dt_util.now().isoformat(), "events": {}}
+        self._task = None
+        self._unsub = None
+        self._storage_low = False
+        self._source_connected = False
+        self._video_bytes = 0
+        self._video_count = 0
+        self._photo_root = _archive_path(ARCHIVE, config["photo_media_mount"])
+        self._video_root = _archive_path(VIDEO_ARCHIVE, config["video_media_mount"])
+        self._photo_days = config["photo_retention_days"]
+        self._photo_limit = int(config["photo_storage_limit_gib"] * 1024**3)
+        self._save_videos = config["save_videos"]
+        self._video_days = int(config["video_retention_days"])
+        self._video_limit_gib = float(config["video_storage_limit_gib"])
+        self._import_enabled = bool(config["import_history"])
+        self._history_days = int(config["history_days"])
+        self._history_start_ms = None
+        self._photo_available = False
+        self._video_available = False
+        self._photo_bytes = 0
+        self._photo_count = 0
+        self._last_catch_up = {}
+
+    async def async_added_to_hass(self):
+        stored = await self._store.async_load()
+        if isinstance(stored, dict) and isinstance(stored.get("events"), dict):
+            self._data = stored
+        self._configure_history_import()
+        await self._store.async_save(self._data)
+        self._update_summary()
+        self._unsub = async_track_time_interval(self._hass, self._schedule, SCAN_INTERVAL)
+        self._schedule(None)
+
+    async def async_will_remove_from_hass(self):
+        if self._unsub:
+            self._unsub()
+        if self._task and not self._task.done():
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+        await self._store.async_save(self._data)
+
+    async def async_media_index(self, kind, month, date, species, offset, limit, camera=""):
+        """Provide a paginated index of retained media and available filters."""
+        root = self._video_root if kind == "video" else self._photo_root
+        extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
+        records = {}
+        for key, event in self._data["events"].items():
+            paths = event.get("videos" if kind == "video" else "photos", {})
+            camera_id = _camera_id(key.split(":", 1)[0])
+            for path in paths.values():
+                records[path] = {
+                    "camera": camera_id,
+                    "species": event["species"] or ["Unidentified bird"],
+                    "timestamp": event["timestamp"],
+                    "photos": tuple(event.get("photos", {}).values()),
+                }
+        return await self._hass.async_add_executor_job(
+            _media_index, root, extensions, self._photo_root, records,
+            month, date, species, offset, limit, camera, self._camera_names()
+        )
+
+    def _camera_names(self):
+        """Camera names by camera ID, from ha-birdfy, remembered while it is offline."""
+        names = self._data.get("cameras", {})
+        serials = {key.split(":", 1)[0] for key in self._data["events"]} | set(names)
+        return {
+            _camera_id(serial): names.get(serial) or f"Camera {index}"
+            for index, serial in enumerate(sorted(serials), 1)
+        }
+
+    @callback
+    def _schedule(self, _now):
+        if self._task is None or self._task.done():
+            self._task = self._hass.async_create_task(self._scan())
+
+    @callback
+    def _update_summary(self):
+        events = self._data["events"]
+        history = self._data.get("history_import", {})
+        devices = history.get("devices", {})
+        today = dt_util.now().date()
+        previous = today.replace(day=1) - timedelta(days=1)
+        current_summary = _summary(events, today.strftime("%Y-%m"))
+        previous_summary = _summary(events, previous.strftime("%Y-%m"))
+        today_summary = _summary(events, today.isoformat())
+        months = sorted({event["day"][:7] for event in events.values()}, reverse=True)
+        self._attr_native_value = current_summary["visits"]
+        self._attr_extra_state_attributes = {
+            "current_month": current_summary,
+            "previous_month": previous_summary,
+            "today": today_summary,
+            "all_time": _summary(events, ""),
+            "monthly_history": {month: _summary(events, month) for month in months},
+            "tracking_started": self._data["started"],
+            "earliest_saved_visit": min((event["day"] for event in events.values()), default=None),
+            "total_visits": len(events),
+            "total_photos": sum(len(event.get("photos", {})) for event in events.values()),
+            "pending_photo_visits": sum(
+                not event.get("complete", False) and not event.get("photo_unavailable")
+                and (not self._photo_days or event["day"] >= (today - timedelta(days=self._photo_days - 1)).isoformat())
+                for event in events.values()
+            ),
+            "unavailable_photo_visits": sum(bool(event.get("photo_unavailable")) for event in events.values()),
+            "history_import_status": (
+                "disabled" if not self._import_enabled else
+                ("partial" if any(device.get("error") for device in devices.values()) else "complete")
+                if devices and all(device.get("complete") for device in devices.values())
+                else "importing" if devices else "waiting"
+            ),
+            "history_pages_imported": sum(device.get("pages", 0) for device in devices.values()),
+            "history_import_enabled": self._import_enabled,
+            "history_import_days": self._history_days,
+            "history_import_errors": [device["error"] for device in devices.values() if device.get("error")],
+            "cloud_species_count": history.get("species", {}).get("total"),
+            "cloud_species": history.get("species", {}).get("species", []),
+            "cloud_counts": history.get("counts", {}),
+            "cameras": self._camera_summaries(today, previous, months),
+            "pending_video_visits": sum(
+                bool(event.get("media")) and not event.get("video_complete") and not event.get("video_unavailable")
+                and (not self._video_days or event["day"] >= (today - timedelta(days=self._video_days - 1)).isoformat())
+                for event in events.values()
+            ) if self._save_videos else 0,
+            "unavailable_video_visits": sum(bool(event.get("video_unavailable")) for event in events.values()),
+            "source_connected": self._source_connected,
+            "storage_low": self._storage_low,
+            "archive_location": str(self._photo_root),
+            "photo_media_source": _media_id(self._photo_root),
+            "photo_storage_available": self._photo_available,
+            "photos_on_disk": self._photo_count,
+            "photo_bytes": self._photo_bytes,
+            "photo_retention_days": self._photo_days,
+            "photo_storage_limit_gib": self._photo_limit / 1024**3,
+            "video_enabled": self._save_videos,
+            "video_count": self._video_count,
+            "video_bytes": self._video_bytes,
+            "video_archive_location": str(self._video_root),
+            "video_media_source": _media_id(self._video_root),
+            "video_storage_available": self._video_available,
+            "video_retention_days": self._video_days,
+            "video_storage_limit_gib": self._video_limit_gib,
+        }
+
+    def _camera_summaries(self, today, previous, months):
+        """Names for every camera; statistics too when there is more than one."""
+        names = self._camera_names()
+        by_camera = {camera_id: {} for camera_id in names}
+        for key, event in self._data["events"].items():
+            by_camera.setdefault(_camera_id(key.split(":", 1)[0]), {})[key] = event
+        cameras = {}
+        for camera_id, events in by_camera.items():
+            cameras[camera_id] = {"name": names.get(camera_id, "Camera")}
+            if len(by_camera) < 2:
+                # One camera: its statistics are the totals already shown.
+                continue
+            cameras[camera_id].update({
+                "current_month": _summary(events, today.strftime("%Y-%m")),
+                "previous_month": _summary(events, previous.strftime("%Y-%m")),
+                "today": _summary(events, today.isoformat()),
+                "all_time": _summary(events, ""),
+                "monthly_history": {month: _summary(events, month) for month in months},
+                "earliest_saved_visit": min((event["day"] for event in events.values()), default=None),
+                "total_visits": len(events),
+            })
+        return cameras
+
+    def _configure_history_import(self):
+        """Keep a fixed import boundary and resume only the selected history range."""
+        history = self._data.setdefault("history_import", {"devices": {}, "counts": {}})
+        previous = history.get("selection")
+        selection = {"enabled": self._import_enabled, "days": self._history_days}
+        if not self._import_enabled:
+            started = dt_util.parse_datetime(self._data["started"]) or dt_util.now()
+            selection["start_ms"] = int(started.timestamp() * 1000)
+        elif previous and previous.get("enabled") and previous.get("days") == self._history_days:
+            selection["start_ms"] = previous.get("start_ms")
+        else:
+            selection["start_ms"] = (
+                int((dt_util.now() - timedelta(days=self._history_days)).timestamp() * 1000)
+                if self._history_days else None
+            )
+        # Existing v1.5 archives already imported all available history.
+        # Preserve that cursor on upgrade; changed selections start a new
+        # deduplicated pass without deleting anything already archived.
+        if previous and previous != selection and self._import_enabled:
+            history["devices"] = {}
+        history["selection"] = selection
+        self._history_start_ms = selection["start_ms"]
+
+    def _record_event(self, serial, event):
+        """Merge a source event into the deduplicated local history."""
+        if not is_bird(event) or not event.alarm_id or not event.timestamp:
+            return False
+        key = f"{serial}:{event.alarm_id}"
+        events = self._data["events"]
+        if key not in events and self._history_start_ms and event.timestamp * 1000 < self._history_start_ms:
+            return False
+        date = dt_util.as_local(dt_util.utc_from_timestamp(event.timestamp))
+        names = _species(event.species)
+        record = events.setdefault(key, {
+            "day": date.date().isoformat(),
+            "timestamp": date.isoformat(),
+            "species": names,
+            "photos": {},
+            "complete": False,
+        })
+        reference = media_reference(event)
+        changed = record.get("media") != reference
+        if changed:
+            record["media"] = reference
+        if record["species"] != names:
+            record["species"] = names
+            changed = True
+        return changed
+
+    async def _import_history(self, serial, coordinator):
+        """Resume paging through the retained cloud history for this feeder."""
+        if not self._import_enabled:
+            return
+        history = self._data.setdefault("history_import", {"devices": {}, "counts": {}})
+        progress = history["devices"].setdefault(serial, {"pages": 0, "start_ms": self._history_start_ms})
+        if progress.get("complete") and serial in history["counts"] and "species" in history:
+            return
+        if not progress.get("complete"):
+            for _ in range(HISTORY_PAGES_PER_SCAN):
+                try:
+                    events, next_cursor, count = await async_event_page(coordinator.api, serial, progress)
+                    oldest = min((int(event.timestamp * 1000) for event in events), default=None)
+                    for event in events:
+                        self._record_event(serial, event)
+                    progress.pop("error", None)
+                    progress["pages"] += 1
+                    previous_oldest = progress.get("oldest_ms")
+                    if oldest is not None:
+                        progress["oldest_ms"] = min(oldest, previous_oldest or oldest)
+                    previous_cursor = progress.get("cursor")
+                    if not count:
+                        progress["complete"] = True
+                    elif self._history_start_ms and oldest and oldest <= self._history_start_ms:
+                        progress["complete"] = True
+                    elif next_cursor and next_cursor != previous_cursor:
+                        progress["cursor"] = next_cursor
+                    elif count >= PAGE_SIZE and oldest and (previous_oldest is None or oldest < previous_oldest):
+                        # Some devices omit the cursor; move the end boundary backward.
+                        progress.pop("cursor", None)
+                        progress["end_ms"] = oldest - 1
+                    elif next_cursor and next_cursor == previous_cursor:
+                        progress["error"] = "Cloud pagination stopped making progress"
+                        progress["complete"] = True
+                    else:
+                        progress["complete"] = True
+                    await self._store.async_save(self._data)
+                    if progress.get("complete"):
+                        break
+                    await asyncio.sleep(0.4)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:
+                    progress["error"] = type(err).__name__
+                    _LOGGER.warning("Birdfy history import paused: %s", type(err).__name__)
+                    await self._store.async_save(self._data)
+                    break
+        # These cloud summaries are separate from exact, deduplicated local visits.
+        # Read them once so a large media backlog does not repeatedly call the API.
+        if serial not in history["counts"]:
+            try:
+                history["counts"][serial] = await async_cloud_counts(coordinator.api, serial)
+            except Exception as err:
+                _LOGGER.debug("Cloud count import unavailable: %s", type(err).__name__)
+        if "species" not in history:
+            try:
+                history["species"] = await async_cloud_species(coordinator.api)
+            except Exception as err:
+                _LOGGER.debug("Cloud species import unavailable: %s", type(err).__name__)
+        await self._store.async_save(self._data)
+
+    def _catch_up_due(self, serial, was_connected):
+        """After a restart or a lost connection, and every few hours as a safety net."""
+        last = self._last_catch_up.get(serial)
+        return not was_connected or last is None or dt_util.utcnow() - last >= CATCH_UP_INTERVAL
+
+    async def _catch_up(self, serial, coordinator):
+        """Recover visits newer than the newest saved one that fell outside the recent-events window."""
+        prefix = f"{serial}:"
+        newest = max((
+            record["media"]["timestamp"] for key, record in self._data["events"].items()
+            if key.startswith(prefix) and record.get("media", {}).get("timestamp")
+        ), default=None)
+        if newest is None:
+            # Nothing saved yet to measure a gap from; live events start the record.
+            self._last_catch_up[serial] = dt_util.utcnow()
+            return False
+        # A minute of overlap; deduplication by event ID absorbs the repeats.
+        progress = {"start_ms": int(newest * 1000) - 60_000}
+        changed = False
+        try:
+            for _ in range(CATCH_UP_MAX_PAGES):
+                events, next_cursor, count = await async_event_page(coordinator.api, serial, progress)
+                for event in events:
+                    changed = self._record_event(serial, event) or changed
+                oldest = min((int(event.timestamp * 1000) for event in events), default=None)
+                if count < PAGE_SIZE:
+                    break
+                if next_cursor and next_cursor != progress.get("cursor"):
+                    progress["cursor"] = next_cursor
+                elif oldest and oldest > progress["start_ms"] and oldest - 1 < progress.get("end_ms", float("inf")):
+                    progress.pop("cursor", None)
+                    progress["end_ms"] = oldest - 1
+                else:
+                    break
+                await asyncio.sleep(0.4)
+            else:
+                _LOGGER.warning("Birdfy catch-up stopped after %s pages", CATCH_UP_MAX_PAGES)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            _LOGGER.warning("Birdfy catch-up paused: %s", type(err).__name__)
+            # Retry in about ten minutes rather than on every scan.
+            self._last_catch_up[serial] = dt_util.utcnow() - CATCH_UP_INTERVAL + timedelta(minutes=10)
+            return changed
+        self._last_catch_up[serial] = dt_util.utcnow()
+        return changed
+
+    async def _scan(self):
+        events = self._data["events"]
+        candidates = []
+        video_candidates = []
+        video_enabled = self._save_videos
+        video_days = self._video_days
+        video_limit = int(self._video_limit_gib * 1024**3)
+        cutoff = (dt_util.now().date() - timedelta(days=video_days - 1)).isoformat() if video_days else None
+        photo_cutoff = (
+            (dt_util.now().date() - timedelta(days=self._photo_days - 1)).isoformat()
+            if self._photo_days else None
+        )
+        changed = False
+        coordinators = {}
+        recent_objects = {}
+        was_connected = self._source_connected
+        self._source_connected = False
+        for entry in self._hass.config_entries.async_entries(SOURCE_DOMAIN):
+            if entry.state != ConfigEntryState.LOADED:
+                continue
+            coordinator = getattr(entry, "runtime_data", None)
+            if coordinator is None or not getattr(coordinator, "last_update_success", False):
+                continue
+            self._source_connected = True
+            for serial, device_state in coordinator.states.items():
+                coordinators[serial] = coordinator
+                name = getattr(getattr(device_state, "device", None), "name", None)
+                if isinstance(name, str) and name.strip():
+                    names = self._data.setdefault("cameras", {})
+                    if names.get(serial) != name.strip():
+                        names[serial] = name.strip()
+                        changed = True
+                recent = {event.alarm_id: event for event in device_state.recent_events}
+                recent.update(device_state.today_visits)
+                for event in recent.values():
+                    changed = self._record_event(serial, event) or changed
+                    recent_objects[f"{serial}:{event.alarm_id}"] = event
+                await self._import_history(serial, coordinator)
+                if self._catch_up_due(serial, was_connected):
+                    changed = await self._catch_up(serial, coordinator) or changed
+        for key, record in events.items():
+            serial = key.split(":", 1)[0]
+            coordinator = coordinators.get(serial)
+            if not coordinator or "media" not in record:
+                continue
+            event = recent_objects.get(key) or restore_event(record["media"])
+            if (not photo_cutoff or record["day"] >= photo_cutoff) and not record.get("complete", False) and not record.get("photo_unavailable"):
+                candidates.append((event.timestamp, serial, event, coordinator, key))
+            if video_enabled and (not cutoff or record["day"] >= cutoff) and not record.get("video_complete") and not record.get("video_unavailable"):
+                video_candidates.append((event.timestamp, serial, event, coordinator, key))
+        if changed:
+            await self._store.async_save(self._data)
+
+        try:
+            self._photo_available = await self._hass.async_add_executor_job(_storage_available, self._photo_root)
+            self._video_available = await self._hass.async_add_executor_job(_storage_available, self._video_root)
+            self._storage_low = False
+            if self._photo_available:
+                try:
+                    self._photo_bytes, self._photo_count = await self._hass.async_add_executor_job(
+                        _prune_media, self._photo_root, PHOTO_EXTENSIONS, photo_cutoff, self._photo_limit
+                    )
+                    self._storage_low = (await self._hass.async_add_executor_job(
+                        _storage_free, self._photo_root
+                    )) < MIN_FREE_SPACE
+                except OSError:
+                    self._photo_available = False
+            if self._photo_available and not self._storage_low:
+                # Oldest first so photos nearing expiration are fetched first.
+                batch = HISTORY_PHOTOS_PER_SCAN if len(candidates) > PHOTOS_PER_SCAN else PHOTOS_PER_SCAN
+                for _, serial, event, coordinator, key in sorted(
+                    candidates, key=lambda item: (events[item[4]].get("photo_attempt", 0), item[0])
+                )[:batch]:
+                    record = events[key]
+                    record["photo_attempt"] = dt_util.utcnow().timestamp()
+                    try:
+                        await self._archive_visit(serial, event, coordinator, record)
+                    except (OSError, TimeoutError, ValueError) as err:
+                        _LOGGER.warning("Could not archive a Birdfy visit: %s", type(err).__name__)
+                    except Exception as err:
+                        _LOGGER.warning("Birdfy photo request failed: %s", type(err).__name__)
+                    await self._store.async_save(self._data)
+                    await asyncio.sleep(0.2)
+                try:
+                    self._photo_bytes, self._photo_count = await self._hass.async_add_executor_job(
+                        _prune_media, self._photo_root, PHOTO_EXTENSIONS, photo_cutoff, self._photo_limit
+                    )
+                except OSError:
+                    self._photo_available = False
+            if self._video_available:
+                try:
+                    self._video_bytes, self._video_count = await self._hass.async_add_executor_job(
+                        _prune_media, self._video_root, VIDEO_EXTENSIONS, cutoff, video_limit
+                    )
+                    video_low = (await self._hass.async_add_executor_job(
+                        _storage_free, self._video_root
+                    )) < MIN_FREE_SPACE
+                    self._storage_low = self._storage_low or video_low
+                except OSError:
+                    self._video_available = False
+            if self._video_available and not video_low:
+                for _, serial, event, coordinator, key in sorted(
+                    video_candidates,
+                    key=lambda item: (events[item[4]].get("video_attempt", 0), -item[0]),
+                )[:HISTORY_VIDEOS_PER_SCAN if len(video_candidates) > VIDEOS_PER_SCAN else VIDEOS_PER_SCAN]:
+                    if not self._save_videos:
+                        break
+                    record = events[key]
+                    record["video_attempt"] = dt_util.utcnow().timestamp()
+                    try:
+                        await self._archive_video(serial, event, coordinator, record, cutoff, video_limit)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:
+                        _LOGGER.warning("Birdfy video archive failed: %s", type(err).__name__)
+                    await self._store.async_save(self._data)
+        except Exception as err:
+            _LOGGER.warning("Birdfy archive scan failed: %s", type(err).__name__)
+        finally:
+            self._update_summary()
+            self.async_write_ha_state()
+
+    async def _archive_visit(self, serial, event, coordinator, record):
+        urls = await coordinator.api.async_get_event_picture_urls(serial, event)
+        if not urls:
+            record["photo_empty_responses"] = record.get("photo_empty_responses", 0) + 1
+            if record["photo_empty_responses"] >= 3:
+                record["photo_unavailable"] = True
+            return False
+        record.pop("photo_empty_responses", None)
+        stamp = dt_util.as_local(dt_util.utc_from_timestamp(event.timestamp))
+        identity = hashlib.sha256(f"{serial}:{event.alarm_id}".encode()).hexdigest()[:12]
+        name = _slug("_".join(record["species"]))
+        folder = self._photo_root / record["day"] / f"{stamp:%H%M%S}_{name}_{identity}"
+        session = async_get_clientsession(self._hass)
+        changed = False
+        failures = False
+        gone = False
+        for url in urls:
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                failures = gone = True
+                continue
+            photo_key = hashlib.sha256(parsed.path.encode()).hexdigest()[:16]
+            if photo_key in record["photos"]:
+                continue
+            try:
+                async with session.get(url, timeout=30) as response:
+                    response.raise_for_status()
+                    chunks = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        chunks.extend(chunk)
+                        if len(chunks) > MAX_PHOTO_SIZE:
+                            break
+                    data = bytes(chunks)
+                extension = _image_extension(data)
+                if len(data) > MAX_PHOTO_SIZE or not extension:
+                    failures = gone = True
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                _LOGGER.debug("Birdfy photo download failed: %s", type(err).__name__)
+                failures = True
+                gone = gone or _media_gone(err)
+                continue
+            # Storage errors propagate: a disconnected share must not count
+            # against the photo, and the scan pauses until it returns.
+            relative = await self._hass.async_add_executor_job(
+                _save_photo, self._photo_root, folder, photo_key + extension, data
+            )
+            record["photos"][photo_key] = relative
+            changed = True
+        if not failures and len(record["photos"]) >= max(1, event.picture_count):
+            record["complete"] = True
+            record.pop("photo_failed_attempts", None)
+            return True
+        if changed or not gone:
+            # Progress, or only transient errors such as timeouts: keep trying.
+            record.pop("photo_failed_attempts", None)
+            return changed
+        record["photo_failed_attempts"] = record.get("photo_failed_attempts", 0) + 1
+        if record["photo_failed_attempts"] >= MEDIA_GONE_ATTEMPTS:
+            # Keep any photos already saved; stop requesting the ones that are gone.
+            record["complete" if record["photos"] else "photo_unavailable"] = True
+            return True
+        return changed
+
+    async def _archive_video(self, serial, event, coordinator, record, cutoff, limit):
+        """Fetch fresh links, stream clips to disk, and enforce a separate video budget."""
+        urls = await coordinator.api.async_get_event_video_urls(serial, event)
+        if not urls:
+            record["video_empty_responses"] = record.get("video_empty_responses", 0) + 1
+            if record["video_empty_responses"] >= 3:
+                record["video_unavailable"] = True
+            return
+        record.pop("video_empty_responses", None)
+        stamp = dt_util.as_local(dt_util.utc_from_timestamp(event.timestamp))
+        identity = hashlib.sha256(f"{serial}:{event.alarm_id}".encode()).hexdigest()[:12]
+        name = _slug("_".join(record["species"]))
+        folder = self._video_root / record["day"] / f"{stamp:%H%M%S}_{name}_{identity}"
+        archived = record.setdefault("videos", {})
+        session = async_get_clientsession(self._hass)
+        too_large = 0
+        gone = 0
+        saved = False
+        for url in urls:
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                gone += 1
+                continue
+            key = hashlib.sha256(parsed.path.encode()).hexdigest()[:16]
+            if key in archived:
+                continue
+            target, temporary = await self._hass.async_add_executor_job(
+                _prepare_video_file, self._video_root, folder, key + ".mp4"
+            )
+            if await self._hass.async_add_executor_job(target.is_file):
+                archived[key] = str(target.relative_to(self._video_root))
+                saved = True
+                continue
+            await self._hass.async_add_executor_job(_require_storage, self._video_root)
+            await self._hass.async_add_executor_job(temporary.unlink, True)
+            size = 0
+            try:
+                async with session.get(url, timeout=180) as response:
+                    response.raise_for_status()
+                    if limit and response.content_length and response.content_length > limit:
+                        # A clip larger than the whole budget can never be kept.
+                        too_large += 1
+                        continue
+                    async for chunk in response.content.iter_chunked(1024 * 1024):
+                        size += len(chunk)
+                        if limit and size > limit:
+                            too_large += 1
+                            break
+                        free = await self._hass.async_add_executor_job(
+                            _storage_free, self._video_root
+                        )
+                        if free < MIN_FREE_SPACE + len(chunk):
+                            break
+                        await self._hass.async_add_executor_job(_write_chunk, self._video_root, temporary, chunk)
+                    else:
+                        if size and (not response.content_length or size == response.content_length):
+                            await self._hass.async_add_executor_job(_require_storage, self._video_root)
+                            await self._hass.async_add_executor_job(temporary.replace, target)
+                            archived[key] = str(target.relative_to(self._video_root))
+                            saved = True
+                            await self._hass.async_add_executor_job(
+                                _prune_media, self._video_root, VIDEO_EXTENSIONS, cutoff, limit
+                            )
+            except ClientResponseError as err:
+                if not _media_gone(err):
+                    raise
+                gone += 1
+            finally:
+                if await self._hass.async_add_executor_job(_storage_available, self._video_root):
+                    await self._hass.async_add_executor_job(temporary.unlink, True)
+        if too_large:
+            record["video_too_large"] = too_large
+        if len(archived) + too_large >= len(urls):
+            record["video_complete"] = True
+            record.pop("video_failed_attempts", None)
+        elif gone and not saved and len(archived) + too_large + gone >= len(urls):
+            # Every remaining clip was refused on fresh links.
+            record["video_failed_attempts"] = record.get("video_failed_attempts", 0) + 1
+            if record["video_failed_attempts"] >= MEDIA_GONE_ATTEMPTS:
+                record["video_complete" if archived else "video_unavailable"] = True
+        else:
+            # Progress, or a temporary problem such as low space: keep trying.
+            record["video_complete"] = False
+            record.pop("video_failed_attempts", None)
+        self._video_bytes, self._video_count = await self._hass.async_add_executor_job(
+            _prune_media, self._video_root, VIDEO_EXTENSIONS, cutoff, limit
+        )
+
+
+

@@ -1,0 +1,99 @@
+"""Read older Birdfy event pages using the connected account's API client."""
+
+import json
+from urllib.parse import urlsplit
+
+from custom_components.birdfy_connect.api import BirdfyEvent, _unwrap
+
+PAGE_SIZE = 100
+
+
+async def async_event_page(api, serial, progress):
+    """Read one page and return the next cursor without issuing another login."""
+    params = {"limit": PAGE_SIZE, "ignoreAiLabels": "false", "reverse": 1}
+    if progress.get("cursor"):
+        cursor = progress["cursor"]
+        params["startKey"] = json.dumps(cursor, separators=(",", ":")) if isinstance(cursor, dict) else cursor
+    if progress.get("end_ms"):
+        params["endTime"] = progress["end_ms"]
+    if progress.get("start_ms"):
+        params["startTime"] = progress["start_ms"]
+    response = _unwrap(await api._get(f"{api.api_base}/devices/{serial}/events", params=params))
+    if not isinstance(response, (dict, list)):
+        raise ValueError("Unexpected Birdfy history response")
+    if isinstance(response, dict) and "events" not in response:
+        raise ValueError("Birdfy event list missing")
+    rows = response.get("events", []) if isinstance(response, dict) else response
+    events = [event for row in rows if isinstance(row, dict)
+              if (event := BirdfyEvent.from_api(row)) is not None and event.timestamp]
+    cursor = response.get("startKey") if isinstance(response, dict) else None
+    return events, cursor, len(rows)
+
+
+def is_bird(event):
+    """Accept identified birds and Birdfy's generic bird detection flag."""
+    try:
+        flagged = bool(int(event.raw.get("labelMask", 0)) & 32)
+    except (TypeError, ValueError):
+        flagged = False
+    return event.is_bird or flagged
+
+
+def media_reference(event):
+    """Keep the source's stable object keys, never temporary signed download URLs."""
+    def stable(value):
+        return not isinstance(value, str) or not (
+            value.startswith(("http://", "https://")) and urlsplit(value).query
+        )
+
+    raw = {key: event.raw[key] for key in ("type", "labelMask") if key in event.raw}
+    if stable(event.raw.get("pic")):
+        raw["pic"] = event.raw.get("pic") or ""
+    raw["pictureList"] = [picture for picture in event.pictures if stable(picture)]
+    details = {}
+    for key in ("recordDir", "recordUrl", "aiRecordDir"):
+        value = event.details.get(key)
+        if isinstance(value, str) and not urlsplit(value).query:
+            details[key] = value
+    return {
+        "alarm_id": event.alarm_id,
+        "timestamp": event.timestamp,
+        "ai_status": event.ai_status,
+        "species": event.species,
+        "bird_count": event.bird_count,
+        "confidence": event.confidence,
+        "candidates": event.candidates,
+        "raw": raw,
+        "details": details,
+    }
+
+
+def restore_event(reference):
+    """Reconstruct the source event needed to request a fresh media link."""
+    return BirdfyEvent(**reference)
+
+
+async def async_cloud_counts(api, serial):
+    """Read Birdfy's own aggregate counts separately from the local event log."""
+    response = _unwrap(await api._get(
+        f"{api.api_base}/birdData/eventCount", params={"serialnumber": serial}
+    ))
+    if not isinstance(response, dict):
+        raise ValueError("Unexpected Birdfy count response")
+    counts = {}
+    for item in response.get("birdCountList", []):
+        if isinstance(item, dict) and item.get("tag") and isinstance(item.get("count"), (int, float)):
+            counts[str(item["tag"])] = int(item["count"])
+    return counts
+
+
+async def async_cloud_species(api):
+    """Read the account species list, retaining names and first-seen times only."""
+    response = _unwrap(await api._get(f"{api.api_base}/birdData/summary", params={"pageSize": 100}))
+    if not isinstance(response, dict):
+        raise ValueError("Unexpected Birdfy species response")
+    birds = []
+    for item in response.get("birds", []):
+        if isinstance(item, dict) and item.get("birdName"):
+            birds.append({"species": str(item["birdName"]), "first_seen": item.get("createTime")})
+    return {"total": response.get("total", len(birds)), "species": birds}
