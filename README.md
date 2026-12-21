@@ -12,7 +12,8 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 
 - **Visit history that lasts.** Every bird visit is stored once, so restarts never double-count. Visits missed while Home Assistant was offline are recovered automatically.
 - **Import earlier visits.** On setup, choose to import older visits from your Birdfy account: all available history, or a set number of days.
-- **Statistics.** Visits, species, active days and photos for this month, last month, today and all time, with a species breakdown and your Birdfy species collection with first-seen dates. With more than one camera, every figure is also available per camera.
+- **Statistics.** Visits, species, active days and photos for today, yesterday, this week, this month, last month, every past month and all time, with a species breakdown and your Birdfy species collection with first-seen dates. With more than one camera, every figure is also available per camera.
+- **New species.** The Bird visits card highlights species seen for the first time, compared with every earlier saved visit and your Birdfy account's species collection.
 - **Local photos and videos.** Photos are saved automatically; videos are optional. Each has its own retention period, storage limit and storage location, including a network share.
 - **Motion events (optional).** Also save the photos and videos of events where Birdfy saw motion but identified no bird. They appear in the gallery under **Motion** and never count toward visit statistics.
 - **Dashboard cards.** Latest visitor, monthly recap and a media gallery, all with visual editors. No YAML needed.
@@ -53,7 +54,7 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 | Card | Shows |
 |---|---|
 | **Birdfy Latest Visitor** | The latest photo, species, visit time and feeder battery. Small, medium or large; tap for full size. |
-| **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity and a species breakdown. Choose this month, last month, all history, a past month or your Birdfy species collection. |
+| **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity and a species breakdown, with new species highlighted. Choose today, yesterday, this week, this month, last month, all history, a past month or your Birdfy species collection. |
 | **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** in the species filter, and the card can hide them. Tap to view full size; videos play muted at first. |
 
 <p>
@@ -133,6 +134,8 @@ Include these in your backups.
 - **Motion events.** With **Save motion events** on, events where Birdfy identified no bird are saved with their photos and, if video saving is on, their videos, using the same retention and storage limits as visits. They are kept out of every visit, species and per-camera statistic; the archive sensor reports them separately as `motion_events`. Turning the setting on also reads the history import range once more to find past motion events; visits already saved are not duplicated. If Birdfy identifies a bird later, the event becomes a normal visit.
 - **Unavailable media.** Birdfy removes old media from its cloud over time, so older photos and videos can only be saved while Birdfy still serves them. When Birdfy refuses a visit's media five times in a row, the archive stops requesting it. Timeouts, rate limiting and storage problems are retried. A video larger than the whole video storage limit is skipped.
 - **Cameras** are identified by a short ID derived from the serial number, so serial numbers never appear in entity attributes or on the cards. Camera names come from ha-birdfy and are remembered while it is offline. The per-camera and month-by-month statistics are not written to the recorder database, to keep it small.
+- **History is permanent.** Each visit's date, time, species and camera are kept forever, separately from the media, so every statistic, including all time, stays complete after photos and videos are removed by retention or storage limits.
+- **New species** are those never seen before the start of the chosen period, in any saved visit or in your Birdfy species collection. A week starts on Sunday or Monday according to your Home Assistant country setting.
 - **Birdfy's own totals.** The recap also shows Birdfy's account species collection. These cloud figures are kept separate from the visits counted locally.
 
 ## Compatibility

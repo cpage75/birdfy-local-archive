@@ -292,11 +292,49 @@ def _image_extension(data):
     return None
 
 
-def _summary(events, month):
-    selected = [event for event in events.values() if event["day"].startswith(month)]
+# Countries whose calendars usually start the week on Sunday; elsewhere, Monday.
+SUNDAY_FIRST = {"US", "CA", "MX", "BR", "JP", "IL", "PH", "KR", "TW", "HK", "IN", "ZA", "SA", "PE", "CO"}
+
+
+def _week_start(today, country):
+    return today - timedelta(days=(today.weekday() + 1) % 7 if country in SUNDAY_FIRST else today.weekday())
+
+
+def _first_seen(visits, cloud_species):
+    """The first day each species was known: in saved visits or Birdfy's account collection."""
+    first = {}
+    for event in visits.values():
+        for name in event["species"]:
+            if name not in first or event["day"] < first[name]:
+                first[name] = event["day"]
+    for item in cloud_species or []:
+        try:
+            day = dt_util.as_local(dt_util.utc_from_timestamp(int(item["first_seen"]) / 1000)).date().isoformat()
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        for name in _species([item.get("species")]):
+            if name not in first or day < first[name]:
+                first[name] = day
+    return first
+
+
+def _summary(events, month, first=None, start=None, end=None):
+    """Statistics for a month or day prefix, or for the days from start to end.
+
+    With first-seen days, also lists the species never known before the period began.
+    """
+    if start is None:
+        selected = [event for event in events.values() if event["day"].startswith(month)]
+        start = (month if len(month) == 10 else f"{month}-01") if month else None
+    else:
+        selected = [event for event in events.values() if start <= event["day"] <= end]
     counts = Counter(species for event in selected for species in event["species"])
     ordered = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+    extra = {"start": start, "end": end} if end else {}
+    if first is not None and start:
+        extra["new_species"] = [name for name in ordered if first.get(name, start) >= start]
     return {
+        **extra,
         "month": month,
         "visits": len(selected),
         "species_count": len(ordered),
@@ -428,17 +466,21 @@ class BirdfyArchiveSensor(SensorEntity):
         devices = history.get("devices", {})
         today = dt_util.now().date()
         previous = today.replace(day=1) - timedelta(days=1)
-        current_summary = _summary(events, today.strftime("%Y-%m"))
-        previous_summary = _summary(events, previous.strftime("%Y-%m"))
-        today_summary = _summary(events, today.isoformat())
+        first = _first_seen(events, history.get("species", {}).get("species"))
+        week = _week_start(today, self._hass.config.country)
+        current_summary = _summary(events, today.strftime("%Y-%m"), first)
+        previous_summary = _summary(events, previous.strftime("%Y-%m"), first)
+        today_summary = _summary(events, today.isoformat(), first)
         months = sorted({event["day"][:7] for event in events.values()}, reverse=True)
         self._attr_native_value = current_summary["visits"]
         self._attr_extra_state_attributes = {
             "current_month": current_summary,
             "previous_month": previous_summary,
             "today": today_summary,
+            "yesterday": _summary(events, (today - timedelta(days=1)).isoformat(), first),
+            "this_week": _summary(events, "", first, week.isoformat(), today.isoformat()),
             "all_time": _summary(events, ""),
-            "monthly_history": {month: _summary(events, month) for month in months},
+            "monthly_history": {month: _summary(events, month, first) for month in months},
             "tracking_started": self._data["started"],
             "earliest_saved_visit": min((event["day"] for event in events.values()), default=None),
             "total_visits": len(events),
@@ -465,7 +507,7 @@ class BirdfyArchiveSensor(SensorEntity):
             "cloud_species_count": history.get("species", {}).get("total"),
             "cloud_species": history.get("species", {}).get("species", []),
             "cloud_counts": history.get("counts", {}),
-            "cameras": self._camera_summaries(today, previous, months),
+            "cameras": self._camera_summaries(today, previous, months, first, week),
             "pending_video_visits": sum(
                 bool(event.get("media")) and not event.get("video_complete") and not event.get("video_unavailable")
                 and (not self._video_days or event["day"] >= (today - timedelta(days=self._video_days - 1)).isoformat())
@@ -491,7 +533,7 @@ class BirdfyArchiveSensor(SensorEntity):
             "video_storage_limit_gib": self._video_limit_gib,
         }
 
-    def _camera_summaries(self, today, previous, months):
+    def _camera_summaries(self, today, previous, months, first=None, week=None):
         """Names for every camera; statistics too when there is more than one."""
         names = self._camera_names()
         by_camera = {camera_id: {} for camera_id in names}
@@ -503,12 +545,16 @@ class BirdfyArchiveSensor(SensorEntity):
             if len(by_camera) < 2:
                 # One camera: its statistics are the totals already shown.
                 continue
+            # New species are new to the whole account, not just to this camera.
+            week = week or _week_start(today, None)
             cameras[camera_id].update({
-                "current_month": _summary(events, today.strftime("%Y-%m")),
-                "previous_month": _summary(events, previous.strftime("%Y-%m")),
-                "today": _summary(events, today.isoformat()),
+                "current_month": _summary(events, today.strftime("%Y-%m"), first),
+                "previous_month": _summary(events, previous.strftime("%Y-%m"), first),
+                "today": _summary(events, today.isoformat(), first),
+                "yesterday": _summary(events, (today - timedelta(days=1)).isoformat(), first),
+                "this_week": _summary(events, "", first, week.isoformat(), today.isoformat()),
                 "all_time": _summary(events, ""),
-                "monthly_history": {month: _summary(events, month) for month in months},
+                "monthly_history": {month: _summary(events, month, first) for month in months},
                 "earliest_saved_visit": min((event["day"] for event in events.values()), default=None),
                 "total_visits": len(events),
             })
