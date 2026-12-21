@@ -2,6 +2,10 @@
 
 A Home Assistant companion integration for [ha-birdfy](https://github.com/adkulik/ha-birdfy). It keeps a permanent, local record of your bird feeder visits, saves the photos and (optionally) the videos to your own storage, and adds statistics and dashboard cards. It uses ha-birdfy's existing account connection, so there is no second Birdfy login.
 
+<p align="center">
+  <img src="docs/recap-card.png" alt="Bird visits card showing this month's visits, species, active days, photos and a species breakdown" width="560">
+</p>
+
 > This is an independent community project. It is not affiliated with, endorsed by, or supported by Birdfy or the ha-birdfy project. Birdfy is a trademark of its respective owner.
 
 ## Features
@@ -50,6 +54,16 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 | **Birdfy Latest Visitor** | The latest photo, species, visit time and feeder battery. Small, medium or large; tap for full size. |
 | **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity and a species breakdown. Choose this month, last month, all history, a past month or your Birdfy species collection. |
 | **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Tap to view full size; videos play muted at first. |
+
+<p>
+  <img src="docs/latest-card.png" alt="Latest visitor card" width="300">
+  <img src="docs/recap-card.png" alt="Bird visits card" width="430">
+</p>
+<p>
+  <img src="docs/gallery-card.png" alt="Bird gallery card with photo thumbnails and month, date and species filters" width="740">
+</p>
+
+<sub>Screenshots use demo data, and the bird pictures are illustrations, not camera photos.</sub>
 
 With more than one camera on your Birdfy account, the recap and gallery cards show a camera picker, and the card editors let you choose a camera to show by default. With one camera, nothing changes.
 
