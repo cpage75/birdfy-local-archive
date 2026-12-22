@@ -90,7 +90,7 @@ class BirdfyArchiveRecap extends HTMLElement {
 
 class BirdfyArchiveMediaCard extends HTMLElement {
   static getConfigElement(){const editor=document.createElement("birdfy-archive-card-editor");editor.kind="gallery";return editor;}
-  static getStubConfig(hass){return {entity:archiveEntity(hass),title:"Bird gallery",media_type:"both",rows_per_page:2,thumbnail_size:"medium",show_species_filter:true,show_motion:true,show_storage:true};}
+  static getStubConfig(hass){return {entity:archiveEntity(hass),title:"Bird gallery",media_type:"both",video_playback:"buffered",rows_per_page:2,thumbnail_size:"medium",show_species_filter:true,show_motion:true,show_storage:true};}
   constructor(){
     super();
     this.attachShadow({mode:"open"});
@@ -100,9 +100,12 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.columns=3;
     this.generation=0;
     this.filters={camera:"",month:"",date:"",species:""};
-    this.videoMuted=true;
+    this.videoVolume=1;
+    this.videoMuted=false;
+    this.viewerRequest=null;
   }
   setConfig(config){
+    this.closeViewer();
     this.config={...BirdfyArchiveMediaCard.getStubConfig(this._hass),...config};
     this.rows=Math.max(1,Math.min(8,Number(config.rows_per_page)||Math.round((Number(config.page_size)||12)/6)||2));
     this.mode=this.config.media_type==="video"?"video":"photo";
@@ -119,7 +122,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     if(this._hass)this.refresh();
   }
   connectedCallback(){if(this.q(".grid"))this.observeGrid();}
-  disconnectedCallback(){this.observer?.disconnect();}
+  disconnectedCallback(){this.observer?.disconnect();this.generation++;this.closeViewer();}
   set hass(hass){
     this._hass=hass;
     if(!this.config)return;
@@ -155,7 +158,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
   }
   build(){
     this.shadowRoot.innerHTML='<style>'+baseStyle+
-      '.header{margin-bottom:12px}.tabs{display:flex;gap:6px;padding:4px;border-radius:12px;background:var(--secondary-background-color);border:1px solid var(--divider-color)}.tabs button{border:0;padding:8px 14px;background:transparent;font-weight:600}.tabs button[aria-selected="true"]{background:var(--primary-color);color:var(--text-primary-color,#fff)}.toolbar{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;margin:14px 0}.field{display:grid;gap:4px;font-size:12px;color:var(--secondary-text-color)}.field select{min-height:40px;max-width:100%}.refresh{display:flex;gap:6px;align-items:center;min-height:40px}.totals,.status{font-size:13px;color:var(--secondary-text-color);margin-top:4px}.status{margin:10px 0}.grid{display:grid;grid-template-columns:repeat(var(--columns,3),minmax(0,1fr));gap:12px}.tile{border-radius:13px;text-align:left;padding:0;min-width:0;overflow:hidden;background:var(--card-background-color);display:flex;flex-direction:column;height:100%;border:1px solid var(--divider-color)}.thumb{position:relative;width:100%;aspect-ratio:16/10;background:var(--secondary-background-color);display:grid;place-items:center;overflow:hidden}.thumb img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}.play{position:absolute;z-index:1;display:grid;place-items:center;border-radius:50%;width:42px;height:42px;background:rgba(12,22,29,.72);color:white;border:1px solid #ffffff70}.play ha-icon{--mdc-icon-size:26px}.caption{padding:10px 11px;display:grid;gap:4px;flex:1}.caption strong{font-size:13px;line-height:1.3;overflow-wrap:anywhere}.caption span{font-size:12px;color:var(--secondary-text-color)}.pager{display:flex;justify-content:center;align-items:center;gap:12px;margin-top:16px;font-size:13px}.pager button{display:flex;align-items:center;gap:3px}.storage{margin-top:14px;text-align:right;color:var(--secondary-text-color);font-size:12px}dialog{border:1px solid var(--divider-color);border-radius:16px;padding:12px;background:var(--card-background-color);color:var(--primary-text-color);max-width:96vw;max-height:94vh;box-sizing:border-box;position:fixed;margin:auto;overflow:visible}dialog::backdrop{background:#000d}.viewer-media img,.viewer-media video{display:block;max-width:92vw;max-height:78vh;object-fit:contain;margin:auto;border-radius:6px}.viewer{display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;gap:8px;margin-top:10px}.viewer button{padding:8px;display:grid;place-items:center}.detail{text-align:center;font-size:14px;line-height:1.4;overflow-wrap:anywhere}.close{position:absolute;right:20px;top:20px;z-index:2;color:#fff;background:#111c;border-color:#ffffff55;display:grid;place-items:center;padding:8px;box-shadow:0 2px 10px #0005}</style>'+
+      '.header{margin-bottom:12px}.tabs{display:flex;gap:6px;padding:4px;border-radius:12px;background:var(--secondary-background-color);border:1px solid var(--divider-color)}.tabs button{border:0;padding:8px 14px;background:transparent;font-weight:600}.tabs button[aria-selected="true"]{background:var(--primary-color);color:var(--text-primary-color,#fff)}.toolbar{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;margin:14px 0}.field{display:grid;gap:4px;font-size:12px;color:var(--secondary-text-color)}.field select{min-height:40px;max-width:100%}.refresh{display:flex;gap:6px;align-items:center;min-height:40px}.totals,.status{font-size:13px;color:var(--secondary-text-color);margin-top:4px}.status{margin:10px 0}.grid{display:grid;grid-template-columns:repeat(var(--columns,3),minmax(0,1fr));gap:12px}.tile{border-radius:13px;text-align:left;padding:0;min-width:0;overflow:hidden;background:var(--card-background-color);display:flex;flex-direction:column;height:100%;border:1px solid var(--divider-color)}.thumb{position:relative;width:100%;aspect-ratio:16/10;background:var(--secondary-background-color);display:grid;place-items:center;overflow:hidden}.thumb img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}.play{position:absolute;z-index:1;display:grid;place-items:center;border-radius:50%;width:42px;height:42px;background:rgba(12,22,29,.72);color:white;border:1px solid #ffffff70}.play ha-icon{--mdc-icon-size:26px}.caption{padding:10px 11px;display:grid;gap:4px;flex:1}.caption strong{font-size:13px;line-height:1.3;overflow-wrap:anywhere}.caption span{font-size:12px;color:var(--secondary-text-color)}.pager{display:flex;justify-content:center;align-items:center;gap:12px;margin-top:16px;font-size:13px}.pager button{display:flex;align-items:center;gap:3px}.storage{margin-top:14px;text-align:right;color:var(--secondary-text-color);font-size:12px}dialog{border:1px solid var(--divider-color);border-radius:16px;padding:12px;background:var(--card-background-color);color:var(--primary-text-color);max-width:96vw;max-height:94vh;box-sizing:border-box;position:fixed;margin:auto;overflow:visible}dialog::backdrop{background:#000d}.viewer-media img,.viewer-media video{display:block;max-width:92vw;max-height:78vh;object-fit:contain;margin:auto;border-radius:6px}.viewer{display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;gap:8px;margin-top:10px}.viewer button{padding:8px;display:grid;place-items:center}.loading{display:grid;place-items:center;width:min(640px,88vw);aspect-ratio:16/9;margin:auto;color:var(--secondary-text-color);font-size:14px}.detail{text-align:center;font-size:14px;line-height:1.4;overflow-wrap:anywhere}.close{position:absolute;right:20px;top:20px;z-index:2;color:#fff;background:#111c;border-color:#ffffff55;display:grid;place-items:center;padding:8px;box-shadow:0 2px 10px #0005}</style>'+
       '<ha-card><div class="header"><div><h2 class="title"></h2><div class="totals"></div></div><div class="tabs" role="tablist"><button class="photos" role="tab">Photos</button><button class="videos" role="tab">Videos</button></div></div><div class="toolbar"><label class="field camera-filter" hidden>Camera<select class="camera" aria-label="Filter by camera"></select></label><label class="field">Month<select class="month" aria-label="Filter by month"></select></label><label class="field">Date<select class="date" aria-label="Filter by date"></select></label><label class="field species-filter">Species<select class="species" aria-label="Filter by species"></select></label><button class="refresh" aria-label="Refresh gallery"><ha-icon icon="mdi:refresh"></ha-icon>Refresh</button></div><div class="status" role="status"></div><div class="grid"></div><div class="pager"><button class="prev"><ha-icon icon="mdi:chevron-left"></ha-icon>Previous</button><span class="page"></span><button class="next">Next<ha-icon icon="mdi:chevron-right"></ha-icon></button></div><div class="storage"></div><dialog aria-label="Bird media viewer"><button class="close" aria-label="Close viewer"><ha-icon icon="mdi:close"></ha-icon></button><div class="viewer-media"></div><div class="viewer"><button class="older" aria-label="Previous item"><ha-icon icon="mdi:chevron-left"></ha-icon></button><span class="detail"></span><button class="newer" aria-label="Next item"><ha-icon icon="mdi:chevron-right"></ha-icon></button></div></dialog></ha-card>';
     this.q(".title").textContent=this.config.title||"Bird gallery";
     this.q(".tabs").hidden=this.config.media_type!=="both";
@@ -173,12 +176,9 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.q(".older").onclick=()=>this.open(this.active-1);
     this.q(".newer").onclick=()=>this.open(this.active+1);
     const dialog=this.q("dialog");
-    this.q(".close").onclick=()=>dialog.close();
-    dialog.addEventListener("click",event=>{if(event.target===dialog)dialog.close();});
-    dialog.addEventListener("close",()=>{
-      this.rememberVolume();
-      this.q(".viewer-media").replaceChildren();
-    });
+    this.q(".close").onclick=()=>this.closeViewer();
+    dialog.addEventListener("click",event=>{if(event.target===dialog)this.closeViewer();});
+    dialog.addEventListener("cancel",event=>{event.preventDefault();this.closeViewer();});
     this.fillOptions(".month",[],"All months","","month");
     this.fillOptions(".date",[],"All dates","","date");
     this.fillOptions(".species",[],"All species","","species");
@@ -257,34 +257,81 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.q(".page").textContent=(this.page+1)+" of "+pages;
     this.q(".prev").disabled=this.page===0;this.q(".next").disabled=this.page+1>=pages;
   }
-  rememberVolume(){
-    const previous=this.q(".viewer-media video");
-    if(previous){this.videoMuted=previous.muted;previous.pause();}
+  stopViewerRequest(){
+    const request=this.viewerRequest;
+    this.viewerRequest=null;
+    const video=this.q(".viewer-media video");
+    if(video){
+      this.videoVolume=video.volume;
+      this.videoMuted=video.muted;
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+    if(request){
+      request.abort.abort();
+      if(request.url)URL.revokeObjectURL(request.url);
+    }
+    this.q(".viewer-media")?.replaceChildren();
+  }
+  closeViewer(){
+    this.stopViewerRequest();
+    const dialog=this.q("dialog");
+    if(dialog?.open)dialog.close();
+  }
+  async loadVideo(url,load,progress){
+    const response=await fetch(url,{signal:load.abort.signal});
+    if(!response.ok||!response.body)throw new Error("HTTP "+response.status);
+    const size=Number(response.headers.get("content-length"))||0,reader=response.body.getReader(),parts=[];let received=0;
+    const maxBytes=128*1024*1024;
+    try{
+      if(size>maxBytes)throw new Error("Video exceeds buffered playback limit. Select Streaming in card settings.");
+      for(;;){
+        const {done,value}=await reader.read();if(done)break;
+        received+=value.length;
+        if(received>maxBytes)throw new Error("Video exceeds buffered playback limit. Select Streaming in card settings.");
+        parts.push(value);
+        progress(size?Math.min(99,Math.round(received*100/size))+"%":(received/1048576).toFixed(1)+" MB");
+      }
+      if(load.abort.signal.aborted)throw new DOMException("Video request cancelled","AbortError");
+      load.url=URL.createObjectURL(new Blob(parts,{type:response.headers.get("content-type")||"video/mp4"}));
+      return load.url;
+    }finally{
+      await reader.cancel().catch(()=>{});
+      reader.releaseLock();
+    }
   }
   async open(index){
     if(index<0||index>=this.total)return;
+    this.stopViewerRequest();
+    const request={abort:new AbortController(),url:""};
+    this.viewerRequest=request;
+    const current=()=>this.viewerRequest===request&&!request.abort.signal.aborted;
     const targetPage=Math.floor(index/this.pageSize);
     if(targetPage!==this.page){
       this.page=targetPage;
-      if(!await this.refresh())return;
+      if(!await this.refresh()||!current())return;
     }
     const item=this.items[index-this.page*this.pageSize];if(!item)return;
     this.active=index;
     const dialog=this.q("dialog"),container=this.q(".viewer-media"),mode=this.mode;
-    this.rememberVolume();
-    const media=node(mode==="video"?"video":"img");container.replaceChildren(media);
-    if(mode==="video"){media.controls=true;media.playsInline=true;media.autoplay=true;media.muted=this.videoMuted;}
+    const media=node(mode==="video"?"video":"img"),loading=mode==="video"?node("p","loading","Loading video…"):null;
+    container.replaceChildren(...(loading?[loading]:[media]));
+    if(mode==="video"){media.controls=true;media.playsInline=true;media.preload="auto";media.muted=this.videoMuted;media.volume=this.videoVolume;}
     else media.alt=item.species;
     this.q(".detail").textContent=item.species+" · "+dateLabel(item.date)+" · "+item.time+" · "+(index+1)+" / "+this.total;
     this.q(".older").disabled=index===0;this.q(".newer").disabled=index===this.total-1;
     if(!dialog.open)dialog.showModal();
     try{
       const url=await this.resolve(item.media_content_id);
-      if(media.isConnected&&dialog.open){
-        media.src=url;
-        if(mode==="video")media.play().catch(()=>{media.muted=true;media.play().catch(()=>{});});
-      }
-    }catch(error){if(media.isConnected)container.replaceChildren(node("p","empty","Media could not be opened."));}
+      if(!current()||!dialog.open)return;
+      if(mode!=="video"){media.src=url;return;}
+      const source=this.config.video_playback==="streaming"?url:await this.loadVideo(url,request,text=>{if(current())loading.textContent="Loading video… "+text;});
+      if(!current()||!dialog.open)return;
+      media.src=source;container.replaceChildren(media);
+      try{await media.play();}
+      catch(error){if(current()&&error.name==="NotAllowedError"&&!media.muted){media.muted=true;await media.play().catch(()=>{});}}
+    }catch(error){if(current()&&dialog.open){this.stopViewerRequest();container.replaceChildren(node("p","empty",error.message?.startsWith("Video exceeds")?error.message:"Media could not be opened. Close the viewer and try again."));}}
   }
 }
 
@@ -348,7 +395,7 @@ class BirdfyArchiveCardEditor extends HTMLElement {
     const checkbox=(name,label)=>'<label class="check"><input type="checkbox" name="'+name+'">'+label+'</label>';
     this.shadowRoot.innerHTML='<style>:host{display:block}form{display:grid;gap:14px;padding:8px 0}label{display:grid;gap:6px;font-size:14px;color:var(--primary-text-color)}input,select{font:inherit;color:var(--primary-text-color);background:var(--secondary-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:10px;box-sizing:border-box;width:100%}.check{display:flex;align-items:center;gap:10px}.check input{width:20px;height:20px;accent-color:var(--primary-color)}</style><form><label>Card title<input name="title" type="text"></label><label>'+ (isLatest?"Feeder photo":"Archive")+'<select name="entity">'+options+'</select></label>'+
       cameraField+(isLatest?select("image_size","Card size",[["small","Small"],["medium","Medium"],["large","Large"]])+checkbox("show_battery","Show feeder battery"):type==="recap"?select("stats_layout","Statistics layout",[["1x4","1 column × 4 rows"],["2x2","2 columns × 2 rows"],["4x1","4 columns × 1 row"]])+select("period","Default recap period",[["today","Today"],["yesterday","Yesterday"],["this_week","This week"],["current_month","This month"],["previous_month","Last month"],["all_time","All archived history"],["cloud_species","Birdfy species collection"]])+checkbox("show_today","Show today’s visits")+checkbox("show_species","Show species chart")+checkbox("show_new_species","Highlight new species"):
-      select("media_type","Show",[["both","Photos and videos"],["photo","Photos only"],["video","Videos only"]])+select("thumbnail_size","Thumbnail size",[["small","Small"],["medium","Medium"],["large","Large"]])+select("rows_per_page","Rows per page",[[1,"1 row"],[2,"2 rows"],[3,"3 rows"],[4,"4 rows"],[6,"6 rows"],[8,"8 rows"]])+checkbox("show_species_filter","Show species filter")+checkbox("show_motion","Show motion events")+checkbox("show_storage","Show storage usage"))+'</form>';
+      select("media_type","Show",[["both","Photos and videos"],["photo","Photos only"],["video","Videos only"]])+select("video_playback","Video playback",[["buffered","Download fully before playing (recommended for slow connections)"],["streaming","Streaming (start playing immediately)"]])+select("thumbnail_size","Thumbnail size",[["small","Small"],["medium","Medium"],["large","Large"]])+select("rows_per_page","Rows per page",[[1,"1 row"],[2,"2 rows"],[3,"3 rows"],[4,"4 rows"],[6,"6 rows"],[8,"8 rows"]])+checkbox("show_species_filter","Show species filter")+checkbox("show_motion","Show motion events")+checkbox("show_storage","Show storage usage"))+'</form>';
     for(const input of this.shadowRoot.querySelectorAll("input,select")){
       if(input.type==="checkbox")input.checked=values[input.name]!==false;
       else input.value=String(values[input.name]??"");

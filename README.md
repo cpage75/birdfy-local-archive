@@ -55,7 +55,7 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 |---|---|
 | **Birdfy Latest Visitor** | The latest photo, species, visit time and feeder battery. Small, medium or large; tap for full size. |
 | **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity and a species breakdown, with new species highlighted. Choose today, yesterday, this week, this month, last month, all history, a past month or your Birdfy species collection. |
-| **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** in the species filter, and the card can hide them. Tap to view full size; videos play muted at first. |
+| **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** in the species filter, and the card can hide them. Tap to view full size. Videos download completely before autoplay by default, with optional streaming. |
 
 <p>
   <img src="docs/latest-card.png" alt="Latest visitor card" width="300">
@@ -85,7 +85,10 @@ media_type: both
 thumbnail_size: medium
 rows_per_page: 2
 show_motion: true
+video_playback: buffered
 ```
+
+The gallery's **Video playback** setting defaults to downloading the complete video before playing, with progress displayed while it loads. This helps prevent interruptions on slower connections. Choose **Streaming** to start playback as media becomes available. Buffered playback supports videos up to 128 MiB to limit browser memory use. The viewer remembers volume and mute preferences while the card is open; browser autoplay restrictions may require muted playback or a tap on Play.
 
 The recap and gallery cards also accept `camera`, set to a camera ID from the archive sensor's `cameras` attribute. The visual editor fills this in for you.
 
