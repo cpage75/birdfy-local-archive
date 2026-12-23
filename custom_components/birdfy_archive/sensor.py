@@ -112,12 +112,11 @@ def _media_name(record):
 
 
 def _species(names):
-    # Birdfy may identify male and female of one species separately.
-    return sorted({
-        re.sub(r"\s*\((male|female)\)$", "", name.strip(), flags=re.I)
-        for name in names
-        if isinstance(name, str) and name.strip().lower() not in {"", "bird", "unknown", "none"}
-    })
+    # Birdfy may identify male and female of one species separately; placeholders
+    # such as "Unknown bird" or "Bird (male)" are not species.
+    cleaned = (re.sub(r"\s*\((male|female)\)$", "", name.strip(), flags=re.I)
+               for name in names if isinstance(name, str))
+    return sorted({name for name in cleaned if name.lower() not in {"", "bird", "unknown", "unknown bird", "none"}})
 
 
 def _save_photo(root, folder, filename, data):
@@ -622,7 +621,8 @@ class BirdfyArchiveSensor(SensorEntity):
             changed = True
         if changed:
             record["media"] = reference
-        if record["species"] != names:
+        # A later, incomplete recognition never erases an identified species.
+        if record["species"] != names and (names or not record["species"]):
             record["species"] = names
             changed = True
         return changed
@@ -655,8 +655,13 @@ class BirdfyArchiveSensor(SensorEntity):
                     elif next_cursor and next_cursor != previous_cursor:
                         progress["cursor"] = next_cursor
                     elif count >= PAGE_SIZE and oldest and (previous_oldest is None or oldest < previous_oldest):
-                        # Some devices omit the cursor; move the end boundary backward.
+                        # Some devices omit the cursor; move the end boundary backward. It
+                        # keeps the oldest moment, so visits sharing it that did not fit on
+                        # this page are read next (repeats are deduplicated by event ID).
                         progress.pop("cursor", None)
+                        progress["end_ms"] = oldest + 1
+                    elif count >= PAGE_SIZE and oldest and not next_cursor and oldest - 1 < progress.get("end_ms", float("inf")):
+                        # A full page at a single moment: move past it to read anything older.
                         progress["end_ms"] = oldest - 1
                     elif next_cursor and next_cursor == previous_cursor:
                         progress["error"] = "Cloud pagination stopped making progress"
@@ -717,7 +722,12 @@ class BirdfyArchiveSensor(SensorEntity):
                     break
                 if next_cursor and next_cursor != progress.get("cursor"):
                     progress["cursor"] = next_cursor
+                elif oldest and oldest > progress["start_ms"] and oldest + 1 < progress.get("end_ms", float("inf")):
+                    # Keep the oldest moment, so visits sharing it are read next.
+                    progress.pop("cursor", None)
+                    progress["end_ms"] = oldest + 1
                 elif oldest and oldest > progress["start_ms"] and oldest - 1 < progress.get("end_ms", float("inf")):
+                    # A full page at a single moment: move past it.
                     progress.pop("cursor", None)
                     progress["end_ms"] = oldest - 1
                 else:
