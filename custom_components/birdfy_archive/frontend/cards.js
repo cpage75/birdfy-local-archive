@@ -90,7 +90,7 @@ class BirdfyArchiveRecap extends HTMLElement {
 
 class BirdfyArchiveMediaCard extends HTMLElement {
   static getConfigElement(){const editor=document.createElement("birdfy-archive-card-editor");editor.kind="gallery";return editor;}
-  static getStubConfig(hass){return {entity:archiveEntity(hass),title:"Bird gallery",media_type:"both",video_playback:"buffered",rows_per_page:2,thumbnail_size:"medium",show_species_filter:true,show_motion:true,show_storage:true};}
+  static getStubConfig(hass){return {entity:archiveEntity(hass),title:"Bird gallery",media_type:"both",video_playback:"buffered",rows_per_page:2,thumbnail_size:"medium",show_species_filter:true,show_motion:true,show_storage:true,collection_only:false};}
   constructor(){
     super();
     this.attachShadow({mode:"open"});
@@ -99,7 +99,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.page=0;
     this.columns=3;
     this.generation=0;
-    this.filters={camera:"",month:"",date:"",species:""};
+    this.filters={camera:"",month:"",date:"",species:"",collection:""};
     this.videoVolume=1;
     this.videoMuted=false;
     this.viewerRequest=null;
@@ -109,7 +109,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.config={...BirdfyArchiveMediaCard.getStubConfig(this._hass),...config};
     this.rows=Math.max(1,Math.min(8,Number(config.rows_per_page)||Math.round((Number(config.page_size)||12)/6)||2));
     this.mode=this.config.media_type==="video"?"video":"photo";
-    this.filters={...this.filters,camera:this.config.camera||""};
+    this.filters={...this.filters,camera:this.config.camera||"",collection:this.config.collection_only?"only":""};
     this.pageSize=this.columns*this.rows;
     this.page=0;
     this.generation++;
@@ -133,8 +133,11 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.attrs=state?.attributes||{};
     this.updateTotals();
     if(!this.loaded||before?.[this.mode+"_media_source"]!==this.attrs[this.mode+"_media_source"]||
-       before?.[this.mode+"_storage_available"]!==this.attrs[this.mode+"_storage_available"]){
-      this.loaded=true;this.refresh();
+       before?.[this.mode+"_storage_available"]!==this.attrs[this.mode+"_storage_available"]||
+       before?.["collection_"+this.mode+"s"]!==this.attrs["collection_"+this.mode+"s"]){
+      this.loaded=true;
+      // Don't change the list under an open viewer: refresh when it closes.
+      if(this.q("dialog")?.open)this.stale=true;else this.refresh();
     }
   }
   getCardSize(){return 7;}
@@ -158,8 +161,8 @@ class BirdfyArchiveMediaCard extends HTMLElement {
   }
   build(){
     this.shadowRoot.innerHTML='<style>'+baseStyle+
-      '.header{margin-bottom:12px}.tabs{display:flex;gap:6px;padding:4px;border-radius:12px;background:var(--secondary-background-color);border:1px solid var(--divider-color)}.tabs button{border:0;padding:8px 14px;background:transparent;font-weight:600}.tabs button[aria-selected="true"]{background:var(--primary-color);color:var(--text-primary-color,#fff)}.toolbar{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;margin:14px 0}.field{display:grid;gap:4px;font-size:12px;color:var(--secondary-text-color)}.field select{min-height:40px;max-width:100%}.refresh{display:flex;gap:6px;align-items:center;min-height:40px}.totals,.status{font-size:13px;color:var(--secondary-text-color);margin-top:4px}.status{margin:10px 0}.grid{display:grid;grid-template-columns:repeat(var(--columns,3),minmax(0,1fr));gap:12px}.tile{border-radius:13px;text-align:left;padding:0;min-width:0;overflow:hidden;background:var(--card-background-color);display:flex;flex-direction:column;height:100%;border:1px solid var(--divider-color)}.thumb{position:relative;width:100%;aspect-ratio:16/10;background:var(--secondary-background-color);display:grid;place-items:center;overflow:hidden}.thumb img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}.play{position:absolute;z-index:1;display:grid;place-items:center;border-radius:50%;width:42px;height:42px;background:rgba(12,22,29,.72);color:white;border:1px solid #ffffff70}.play ha-icon{--mdc-icon-size:26px}.caption{padding:10px 11px;display:grid;gap:4px;flex:1}.caption strong{font-size:13px;line-height:1.3;overflow-wrap:anywhere}.caption span{font-size:12px;color:var(--secondary-text-color)}.pager{display:flex;justify-content:center;align-items:center;gap:12px;margin-top:16px;font-size:13px}.pager button{display:flex;align-items:center;gap:3px}.storage{margin-top:14px;text-align:right;color:var(--secondary-text-color);font-size:12px}dialog{border:1px solid var(--divider-color);border-radius:16px;padding:12px;background:var(--card-background-color);color:var(--primary-text-color);max-width:96vw;max-height:94vh;box-sizing:border-box;position:fixed;margin:auto;overflow:visible}dialog::backdrop{background:#000d}.viewer-media img,.viewer-media video{display:block;max-width:92vw;max-height:78vh;object-fit:contain;margin:auto;border-radius:6px}.viewer{display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;gap:8px;margin-top:10px}.viewer button{padding:8px;display:grid;place-items:center}.loading{display:grid;place-items:center;width:min(640px,88vw);aspect-ratio:16/9;margin:auto;color:var(--secondary-text-color);font-size:14px}.detail{text-align:center;font-size:14px;line-height:1.4;overflow-wrap:anywhere}.close{position:absolute;right:20px;top:20px;z-index:2;color:#fff;background:#111c;border-color:#ffffff55;display:grid;place-items:center;padding:8px;box-shadow:0 2px 10px #0005}</style>'+
-      '<ha-card><div class="header"><div><h2 class="title"></h2><div class="totals"></div></div><div class="tabs" role="tablist"><button class="photos" role="tab">Photos</button><button class="videos" role="tab">Videos</button></div></div><div class="toolbar"><label class="field camera-filter" hidden>Camera<select class="camera" aria-label="Filter by camera"></select></label><label class="field">Month<select class="month" aria-label="Filter by month"></select></label><label class="field">Date<select class="date" aria-label="Filter by date"></select></label><label class="field species-filter">Species<select class="species" aria-label="Filter by species"></select></label><button class="refresh" aria-label="Refresh gallery"><ha-icon icon="mdi:refresh"></ha-icon>Refresh</button></div><div class="status" role="status"></div><div class="grid"></div><div class="pager"><button class="prev"><ha-icon icon="mdi:chevron-left"></ha-icon>Previous</button><span class="page"></span><button class="next">Next<ha-icon icon="mdi:chevron-right"></ha-icon></button></div><div class="storage"></div><dialog aria-label="Bird media viewer"><button class="close" aria-label="Close viewer"><ha-icon icon="mdi:close"></ha-icon></button><div class="viewer-media"></div><div class="viewer"><button class="older" aria-label="Previous item"><ha-icon icon="mdi:chevron-left"></ha-icon></button><span class="detail"></span><button class="newer" aria-label="Next item"><ha-icon icon="mdi:chevron-right"></ha-icon></button></div></dialog></ha-card>';
+      '.header{margin-bottom:12px}.tabs{display:flex;gap:6px;padding:4px;border-radius:12px;background:var(--secondary-background-color);border:1px solid var(--divider-color)}.tabs button{border:0;padding:8px 14px;background:transparent;font-weight:600}.tabs button[aria-selected="true"]{background:var(--primary-color);color:var(--text-primary-color,#fff)}.toolbar{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;margin:14px 0}.field{display:grid;gap:4px;font-size:12px;color:var(--secondary-text-color)}.field select{min-height:40px;max-width:100%}.refresh{display:flex;gap:6px;align-items:center;min-height:40px}.totals,.status{font-size:13px;color:var(--secondary-text-color);margin-top:4px}.status{margin:10px 0}.grid{display:grid;grid-template-columns:repeat(var(--columns,3),minmax(0,1fr));gap:12px}.tile{border-radius:13px;text-align:left;padding:0;min-width:0;overflow:hidden;background:var(--card-background-color);display:flex;flex-direction:column;height:100%;border:1px solid var(--divider-color)}.thumb{position:relative;width:100%;aspect-ratio:16/10;background:var(--secondary-background-color);display:grid;place-items:center;overflow:hidden}.thumb img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}.play{position:absolute;z-index:1;display:grid;place-items:center;border-radius:50%;width:42px;height:42px;background:rgba(12,22,29,.72);color:white;border:1px solid #ffffff70}.play ha-icon{--mdc-icon-size:26px}.caption{padding:10px 11px;display:grid;gap:4px;flex:1}.caption strong{font-size:13px;line-height:1.3;overflow-wrap:anywhere}.caption span{font-size:12px;color:var(--secondary-text-color)}.pager{display:flex;justify-content:center;align-items:center;gap:12px;margin-top:16px;font-size:13px}.pager button{display:flex;align-items:center;gap:3px}.storage{margin-top:14px;text-align:right;color:var(--secondary-text-color);font-size:12px}dialog{border:1px solid var(--divider-color);border-radius:16px;padding:12px;background:var(--card-background-color);color:var(--primary-text-color);max-width:96vw;max-height:94vh;box-sizing:border-box;position:fixed;margin:auto;overflow:visible;overflow-y:auto}dialog::backdrop{background:#000d}.viewer-media img,.viewer-media video{display:block;max-width:92vw;max-height:78vh;object-fit:contain;margin:auto;border-radius:6px}.viewer{display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;gap:8px;margin-top:10px}.viewer button{padding:8px;display:grid;place-items:center}.loading{display:grid;place-items:center;width:min(640px,88vw);aspect-ratio:16/9;margin:auto;color:var(--secondary-text-color);font-size:14px}.detail{text-align:center;font-size:14px;line-height:1.4;overflow-wrap:anywhere}.close{position:absolute;right:20px;top:20px;z-index:2;color:#fff;background:#111c;border-color:#ffffff55;display:grid;place-items:center;padding:8px;box-shadow:0 2px 10px #0005}.collection-toggle{display:flex;gap:6px;align-items:center;min-height:40px}.collection-toggle[aria-pressed="true"]{background:var(--primary-color);color:var(--text-primary-color,#fff);border-color:var(--primary-color)}.star{position:absolute;z-index:1;top:8px;left:8px;display:grid;place-items:center;border-radius:50%;width:28px;height:28px;background:rgba(12,22,29,.72);color:#ffd54f}.star ha-icon{--mdc-icon-size:18px}.collect-bar{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:8px;margin-top:8px}.collect{display:flex;gap:6px;align-items:center}.confirm{display:grid;gap:8px;justify-items:center;text-align:center;max-width:560px;font-size:14px}.confirm div{display:flex;gap:8px}.confirm-yes{color:var(--error-color,#db4437)}.collect-status{font-size:13px;color:var(--secondary-text-color)}</style>'+
+      '<ha-card><div class="header"><div><h2 class="title"></h2><div class="totals"></div></div><div class="tabs" role="tablist"><button class="photos" role="tab">Photos</button><button class="videos" role="tab">Videos</button></div></div><div class="toolbar"><label class="field camera-filter" hidden>Camera<select class="camera" aria-label="Filter by camera"></select></label><label class="field">Month<select class="month" aria-label="Filter by month"></select></label><label class="field">Date<select class="date" aria-label="Filter by date"></select></label><label class="field species-filter">Species<select class="species" aria-label="Filter by species"></select></label><button class="collection-toggle" aria-pressed="false"><ha-icon icon="mdi:star-outline"></ha-icon>Collection</button><button class="refresh" aria-label="Refresh gallery"><ha-icon icon="mdi:refresh"></ha-icon>Refresh</button></div><div class="status" role="status"></div><div class="grid"></div><div class="pager"><button class="prev"><ha-icon icon="mdi:chevron-left"></ha-icon>Previous</button><span class="page"></span><button class="next">Next<ha-icon icon="mdi:chevron-right"></ha-icon></button></div><div class="storage"></div><dialog aria-label="Bird media viewer"><button class="close" aria-label="Close viewer"><ha-icon icon="mdi:close"></ha-icon></button><div class="viewer-media"></div><div class="viewer"><button class="older" aria-label="Previous item"><ha-icon icon="mdi:chevron-left"></ha-icon></button><span class="detail"></span><button class="newer" aria-label="Next item"><ha-icon icon="mdi:chevron-right"></ha-icon></button></div><div class="collect-bar"><button class="collect"></button><div class="confirm" hidden><span class="confirm-text"></span><div><button class="confirm-yes">Remove and delete</button><button class="confirm-no">Keep in Collection</button></div></div><span class="collect-status" role="status"></span></div></dialog></ha-card>';
     this.q(".title").textContent=this.config.title||"Bird gallery";
     this.q(".tabs").hidden=this.config.media_type!=="both";
     this.q(".species-filter").hidden=this.config.show_species_filter===false;
@@ -171,6 +174,9 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.q(".date").onchange=()=>{this.filters.date=this.q(".date").value;this.page=0;this.refresh();};
     this.q(".species").onchange=()=>{this.filters.species=this.q(".species").value;this.page=0;this.refresh();};
     this.q(".refresh").onclick=()=>this.refresh();
+    this.q(".collection-toggle").hidden=!!this.config.collection_only;
+    this.q(".collection-toggle").onclick=()=>{this.filters.collection=this.filters.collection?"":"only";this.page=0;this.refresh();};
+    this.q(".confirm-no").onclick=()=>{this.q(".confirm").hidden=true;const button=this.q(".collect");button.hidden=false;button.disabled=false;};
     this.q(".prev").onclick=()=>{this.page--;this.refresh();};
     this.q(".next").onclick=()=>{this.page++;this.refresh();};
     this.q(".older").onclick=()=>this.open(this.active-1);
@@ -186,8 +192,10 @@ class BirdfyArchiveMediaCard extends HTMLElement {
   updateTotals(){
     const attrs=this.attrs||{};
     if(!this.q(".totals"))return;
-    this.q(".totals").textContent=number(attrs.photos_on_disk??attrs.total_photos)+" photos · "+number(attrs.video_count)+" videos";
-    this.q(".storage").textContent="Stored media: "+gb(attrs.photo_bytes)+" photos · "+gb(attrs.video_bytes)+" videos"+((attrs.pending_photo_visits||attrs.pending_video_visits)?" · Import queue: "+number(attrs.pending_photo_visits)+" photo visits, "+number(attrs.pending_video_visits)+" video visits":"");
+    this.q(".totals").textContent=this.config.collection_only
+      ?number(attrs.collection_photos)+(attrs.collection_photos===1?" photo · ":" photos · ")+number(attrs.collection_videos)+(attrs.collection_videos===1?" video":" videos")+" in your Collection"
+      :number((attrs.photos_on_disk??attrs.total_photos)+(attrs.collection_photos||0))+" photos · "+number((attrs.video_count||0)+(attrs.collection_videos||0))+" videos";
+    this.q(".storage").textContent="Stored media: "+gb(attrs.photo_bytes)+" photos · "+gb(attrs.video_bytes)+" videos"+(attrs.collection_bytes?" · Collection: "+gb(attrs.collection_bytes):"")+((attrs.pending_photo_visits||attrs.pending_video_visits)?" · Import queue: "+number(attrs.pending_photo_visits)+" photo visits, "+number(attrs.pending_video_visits)+" video visits":"");
     this.q(".photos").setAttribute("aria-selected",String(this.mode==="photo"));
     this.q(".videos").setAttribute("aria-selected",String(this.mode==="video"));
   }
@@ -207,10 +215,13 @@ class BirdfyArchiveMediaCard extends HTMLElement {
   async resolve(id){return (await this._hass.callWS({type:"media_source/resolve_media",media_content_id:id})).url;}
   async refresh(){
     if(!this._hass||!this.config)return false;
+    this.stale=false;
     const generation=++this.generation;
     this.updateTotals();
     this.q(".status").textContent="Loading gallery…";
     try{
+      const toggle=this.q(".collection-toggle");toggle.setAttribute("aria-pressed",String(!!this.filters.collection));
+      toggle.querySelector("ha-icon").setAttribute("icon",this.filters.collection?"mdi:star":"mdi:star-outline");
       const result=await this._hass.callWS({type:"birdfy_archive/media_index",kind:this.mode,...this.filters,motion:this.config.show_motion!==false,offset:this.page*this.pageSize,limit:this.pageSize});
       if(generation!==this.generation)return false;
       this.total=result.total;
@@ -226,7 +237,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
       cameraSelect.value=this.cameras.some(camera=>camera.id===this.filters.camera)?this.filters.camera:"";
       this.q(".camera-filter").hidden=this.cameras.length<2&&!this.filters.camera;
       const start=this.page*this.pageSize;
-      this.q(".status").textContent=this.total?"Showing "+number(start+1)+"–"+number(start+this.items.length)+" of "+number(this.total)+" "+(this.mode==="video"?"videos":"photos"):"No matching "+(this.mode==="video"?"videos":"photos")+".";
+      this.q(".status").textContent=this.total?"Showing "+number(start+1)+"–"+number(start+this.items.length)+" of "+number(this.total)+" "+(this.mode==="video"?"videos":"photos"):(this.filters.collection&&!this.filters.month&&!this.filters.date&&!this.filters.species&&!this.filters.camera?"No "+(this.mode==="video"?"videos":"photos")+" in your Collection yet. Open one and select Save to Collection.":"No matching "+(this.mode==="video"?"videos":"photos")+".");
       this.render();
       return true;
     }catch(error){
@@ -250,6 +261,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
         thumb.append(image);
         this.resolve(item.media_content_id).then(url=>{if(image.isConnected)image.src=url;}).catch(()=>{image.alt="Photo unavailable";});
       }
+      if(item.collected){const star=node("span","star"),icon=node("ha-icon");icon.setAttribute("icon","mdi:star");star.title="In your Collection";star.append(icon);thumb.append(star);}
       const caption=node("div","caption");caption.append(node("strong",null,item.species),node("span",null,(this.filters.date?"":dateLabel(item.date)+" · ")+item.time+((this.cameras?.length>1&&!this.filters.camera&&item.camera)?" · "+item.camera:"")));
       button.append(thumb,caption);button.onclick=()=>this.open(start+index);grid.append(button);
     });
@@ -278,6 +290,8 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     this.stopViewerRequest();
     const dialog=this.q("dialog");
     if(dialog?.open)dialog.close();
+    this.viewSerial=(this.viewSerial||0)+1;
+    if(this.stale&&this.isConnected){this.stale=false;this.refresh();}
   }
   async loadVideo(url,load,progress){
     const response=await fetch(url,{signal:load.abort.signal});
@@ -301,6 +315,51 @@ class BirdfyArchiveMediaCard extends HTMLElement {
       reader.releaseLock();
     }
   }
+  showCollect(item,status=""){
+    const button=this.q(".collect");
+    button.hidden=false;button.disabled=false;this.q(".confirm").hidden=true;
+    button.replaceChildren();
+    const icon=node("ha-icon");icon.setAttribute("icon",item.collected?"mdi:star-off-outline":"mdi:star-outline");
+    button.append(icon,document.createTextNode(item.collected?"Remove from Collection":"Save to Collection"));
+    button.onclick=()=>this.collect(item,false);
+    this.q(".confirm-yes").onclick=null;
+    this.q(".collect-status").textContent=status;
+  }
+  async collect(item,confirm){
+    const button=this.q(".collect"),status=this.q(".collect-status"),mode=this.mode,save=!item.collected;
+    const view=this.viewSerial;
+    // Only act on the viewer if it still shows this same file.
+    const still=()=>this.viewSerial===view&&this.q("dialog")?.open&&this.items[this.active-this.page*this.pageSize]===item;
+    button.disabled=true;this.q(".confirm").hidden=true;status.textContent=save?"Saving…":"Removing…";
+    try{
+      const result=await this._hass.callWS({type:"birdfy_archive/collection",kind:mode,media_content_id:item.media_content_id,save,confirm});
+      if(!still()){
+        if(result.deleted||(this.filters.collection&&!result.collected&&!result.confirm)){if(this.q("dialog")?.open)this.stale=true;else this.refresh();}
+        else if(!result.confirm&&this.items.includes(item)){item.collected=result.collected;if(result.media_content_id)item.media_content_id=result.media_content_id;this.render();}
+        return;
+      }
+      if(result.confirm){
+        this.q(".confirm-yes").onclick=()=>{if(still())this.collect(item,true);};
+        const noun=mode==="video"?"video":"photo";
+        this.q(".confirm-text").textContent=(result.confirm==="age"
+          ?"This "+noun+" is older than your "+result.days+" day limit, so it will be permanently deleted."
+          :"Your "+noun+"s are over their "+Number(result.limit_gib).toLocaleString()+" GB limit and this is one of the oldest, so it will be permanently deleted.")+" Remove it from the Collection?";
+        button.hidden=true;this.q(".confirm").hidden=false;status.textContent="";
+        return;
+      }
+      if(result.deleted||(this.filters.collection&&!result.collected)){
+        this.stale=true;this.closeViewer();
+        return;
+      }
+      item.collected=result.collected;item.media_content_id=result.media_content_id;
+      this.showCollect(item,result.collected?"Saved to your Collection.":result.pending_clock?"Removed from your Collection. It will be deleted once the time has been checked against Birdfy.":"Removed from your Collection.");
+      this.render();
+    }catch(error){
+      if(!still())return;
+      button.hidden=false;button.disabled=false;
+      status.textContent={storage_unavailable:"The archive storage is unavailable. Nothing changed.",unauthorized:"Only an administrator can delete saved media. Nothing changed.",already_exists:"A file with that name is already there. Nothing changed.",not_found:"That file is no longer there."}[error?.code]||"That didn't work. Nothing changed.";
+    }
+  }
   async open(index){
     if(index<0||index>=this.total)return;
     this.stopViewerRequest();
@@ -314,6 +373,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     }
     const item=this.items[index-this.page*this.pageSize];if(!item)return;
     this.active=index;
+    this.viewSerial=(this.viewSerial||0)+1;
     const dialog=this.q("dialog"),container=this.q(".viewer-media"),mode=this.mode;
     const media=node(mode==="video"?"video":"img"),loading=mode==="video"?node("p","loading","Loading video…"):null;
     container.replaceChildren(...(loading?[loading]:[media]));
@@ -321,6 +381,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     else media.alt=item.species;
     this.q(".detail").textContent=item.species+" · "+dateLabel(item.date)+" · "+item.time+" · "+(index+1)+" / "+this.total;
     this.q(".older").disabled=index===0;this.q(".newer").disabled=index===this.total-1;
+    this.showCollect(item);
     if(!dialog.open)dialog.showModal();
     try{
       const url=await this.resolve(item.media_content_id);
@@ -395,9 +456,9 @@ class BirdfyArchiveCardEditor extends HTMLElement {
     const checkbox=(name,label)=>'<label class="check"><input type="checkbox" name="'+name+'">'+label+'</label>';
     this.shadowRoot.innerHTML='<style>:host{display:block}form{display:grid;gap:14px;padding:8px 0}label{display:grid;gap:6px;font-size:14px;color:var(--primary-text-color)}input,select{font:inherit;color:var(--primary-text-color);background:var(--secondary-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:10px;box-sizing:border-box;width:100%}.check{display:flex;align-items:center;gap:10px}.check input{width:20px;height:20px;accent-color:var(--primary-color)}</style><form><label>Card title<input name="title" type="text"></label><label>'+ (isLatest?"Feeder photo":"Archive")+'<select name="entity">'+options+'</select></label>'+
       cameraField+(isLatest?select("image_size","Card size",[["small","Small"],["medium","Medium"],["large","Large"]])+checkbox("show_battery","Show feeder battery"):type==="recap"?select("stats_layout","Statistics layout",[["1x4","1 column × 4 rows"],["2x2","2 columns × 2 rows"],["4x1","4 columns × 1 row"]])+select("period","Default recap period",[["today","Today"],["yesterday","Yesterday"],["this_week","This week"],["current_month","This month"],["previous_month","Last month"],["all_time","All archived history"],["cloud_species","Birdfy species collection"]])+checkbox("show_today","Show today’s visits")+checkbox("show_species","Show species chart")+checkbox("show_new_species","Highlight new species"):
-      select("media_type","Show",[["both","Photos and videos"],["photo","Photos only"],["video","Videos only"]])+select("video_playback","Video playback",[["buffered","Download fully before playing (recommended for slow connections)"],["streaming","Streaming (start playing immediately)"]])+select("thumbnail_size","Thumbnail size",[["small","Small"],["medium","Medium"],["large","Large"]])+select("rows_per_page","Rows per page",[[1,"1 row"],[2,"2 rows"],[3,"3 rows"],[4,"4 rows"],[6,"6 rows"],[8,"8 rows"]])+checkbox("show_species_filter","Show species filter")+checkbox("show_motion","Show motion events")+checkbox("show_storage","Show storage usage"))+'</form>';
+      select("media_type","Show",[["both","Photos and videos"],["photo","Photos only"],["video","Videos only"]])+select("video_playback","Video playback",[["buffered","Download fully before playing (recommended for slow connections)"],["streaming","Streaming (start playing immediately)"]])+select("thumbnail_size","Thumbnail size",[["small","Small"],["medium","Medium"],["large","Large"]])+select("rows_per_page","Rows per page",[[1,"1 row"],[2,"2 rows"],[3,"3 rows"],[4,"4 rows"],[6,"6 rows"],[8,"8 rows"]])+checkbox("collection_only","Show only my Collection")+checkbox("show_species_filter","Show species filter")+checkbox("show_motion","Show motion events")+checkbox("show_storage","Show storage usage"))+'</form>';
     for(const input of this.shadowRoot.querySelectorAll("input,select")){
-      if(input.type==="checkbox")input.checked=values[input.name]!==false;
+      if(input.type==="checkbox")input.checked=input.name==="collection_only"?values[input.name]===true:values[input.name]!==false;
       else input.value=String(values[input.name]??"");
       input.onchange=()=>{
         const value=input.type==="checkbox"?input.checked:input.name==="rows_per_page"?Number(input.value):input.value;

@@ -13,6 +13,9 @@ ARCHIVE = Path("/media/birdfy_archive")
 VIDEO_ARCHIVE = Path("/media/birdfy_archive_videos")
 PHOTO_EXTENSIONS = {".jpg", ".png", ".webp"}
 VIDEO_EXTENSIONS = {".mp4"}
+# Saved favourites live in this folder inside each archive, on the same storage, so
+# saving one is a rename. The limits only look at "<day>/<visit>/<file>", never here.
+COLLECTION = "collection"
 
 
 def _moment(path):
@@ -50,18 +53,36 @@ def _storage_free(root):
     return shutil.disk_usage(root.parent).free
 
 
-def _archive_files(root, extensions):
-    """Enumerate only the companion's dated and hashed media files."""
+def _is_media_name(relative, extensions):
+    """True for "<day>/<visit>/<file>" exactly as the archive writes it."""
+    parts = relative.split("/")
+    return (
+        len(parts) == 3
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", parts[0]) is not None
+        and re.fullmatch(r"\d{6}_[A-Za-z0-9_-]+_[a-f0-9]{12}", parts[1]) is not None
+        and re.fullmatch(r"[a-f0-9]{16}\.[a-z0-9]+", parts[2]) is not None
+        and Path(parts[2]).suffix in extensions
+    )
+
+
+def _archive_files(root, extensions, base=None):
+    """Enumerate only the companion's dated and hashed media files.
+
+    With base, the files below it (the Collection), sorted the same way.
+    """
     _require_storage(root)
+    base = base or root
+    if base != root and (not base.is_dir() or base.is_symlink()):
+        return []
     return sorted(
-        (path for path in root.glob("*/*/*")
+        (path for path in base.glob("*/*/*")
          if path.suffix in extensions
          and re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.parent.parent.name)
          and re.fullmatch(r"\d{6}_[A-Za-z0-9_-]+_[a-f0-9]{12}", path.parent.name)
          and re.fullmatch(r"[a-f0-9]{16}", path.stem)
          and path.is_file() and not path.is_symlink()
          and not path.parent.is_symlink() and not path.parent.parent.is_symlink()),
-        key=lambda path: str(path.relative_to(root)),
+        key=lambda path: str(path.relative_to(base)),
     )
 
 
@@ -103,3 +124,105 @@ def _prune_media(root, extensions, cutoff, limit):
         _require_storage(root)
         path.unlink()
     return sum(size for _, size in retained), len(retained), _moment(retained[0][0]) if retained else None
+
+
+def _collection_files(root, extensions):
+    return _archive_files(root, extensions, root / COLLECTION)
+
+
+def _collection_usage(root, extensions):
+    """How many files the Collection holds, and how many bytes."""
+    files = _collection_files(root, extensions)
+    return len(files), sum(path.stat().st_size for path in files)
+
+
+def _checked_collection(root, extensions, relative):
+    """The Collection folder, after checking relative is an archive file name."""
+    if not isinstance(relative, str) or not _is_media_name(relative, extensions):
+        raise ValueError("Not an archive file")
+    collection = root / COLLECTION
+    if collection.is_symlink():
+        raise ValueError("Not an archive file")
+    return collection
+
+
+def _plain_file(path):
+    """A real file, with no link on the way to it inside the archive."""
+    return (path.is_file() and not path.is_symlink() and not path.parent.is_symlink()
+            and not path.parent.parent.is_symlink())
+
+
+def _collected(root, extensions, relative):
+    """Where an archive file is now: True in the Collection, False outside it."""
+    _require_storage(root)
+    collection = _checked_collection(root, extensions, relative)
+    if _plain_file(collection / relative):
+        return True
+    if _plain_file(root / relative):
+        return False
+    raise FileNotFoundError(relative)
+
+
+def _archive_usage(root, extensions):
+    """Bytes and number of files under the limits, and when the oldest was taken."""
+    files = _archive_files(root, extensions)
+    return sum(path.stat().st_size for path in files), len(files), _moment(files[0]) if files else None
+
+
+def _tidy(folder, stop):
+    """Remove folders left empty by a move, up to (not including) stop."""
+    while folder != stop and stop in folder.parents:
+        try:
+            folder.rmdir()
+        except OSError:
+            return
+        folder = folder.parent
+
+
+def _move(root, extensions, relative, into):
+    """Move one saved file into the Collection (into=True) or back out of it.
+
+    relative is the file's place outside the Collection, "<day>/<visit>/<file>".
+    """
+    _require_storage(root)
+    collection = _checked_collection(root, extensions, relative)
+    outside, inside = root / relative, collection / relative
+    source, target = (outside, inside) if into else (inside, outside)
+    if not _plain_file(source):
+        raise FileNotFoundError(relative)
+    if target.is_symlink() or target.parent.is_symlink() or target.parent.parent.is_symlink():
+        raise ValueError("Not an archive file")
+    if target.exists():
+        raise FileExistsError(relative)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _require_storage(root)
+    os.rename(source, target)  # same storage: instant, and never a half file
+    _tidy(source.parent, root if into else collection)
+
+
+def _past_limit(root, extensions, relative, cutoff, limit):
+    """Whether the limits would delete this Collection file once taken out of it.
+
+    Returns "age", "space" or None.
+    """
+    _require_storage(root)
+    collection = _checked_collection(root, extensions, relative)
+    if not _plain_file(collection / relative):
+        raise FileNotFoundError(relative)
+    if cutoff and relative.split("/", 1)[0] < cutoff:
+        return "age"
+    if not limit:
+        return None
+    size = (root / COLLECTION / relative).stat().st_size
+    # Only expired files are left out here: files over the space limit that haven't
+    # been deleted yet still compete with this one, as they will when the limits run.
+    _, retained = _prune_plan(root, extensions, cutoff, 0)
+    items = sorted([(str(path.relative_to(root)), kept) for path, kept in retained] + [(relative, size)])
+    total = sum(kept for _, kept in items)
+    for name, kept in items:
+        if total <= limit:
+            return None
+        if name == relative:
+            return "space"
+        total -= kept
+    return None

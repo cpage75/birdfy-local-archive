@@ -1,0 +1,18 @@
+save_to_collection:
+  fields:
+    media_content_id:
+      required: true
+      example: "media-source://media_source/local/birdfy_archive/2026-12-24/101500_robin_0123456789ab/0123456789abcdef.jpg"
+      selector:
+        text:
+remove_from_collection:
+  fields:
+    media_content_id:
+      required: true
+      example: "media-source://media_source/local/birdfy_archive/collection/2026-12-24/101500_robin_0123456789ab/0123456789abcdef.jpg"
+      selector:
+        text:
+    delete_if_past_limit:
+      default: false
+      selector:
+        boolean:

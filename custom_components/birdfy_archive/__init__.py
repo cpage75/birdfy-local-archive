@@ -1,7 +1,11 @@
 """Local Birdfy visit history and photo archive."""
 
+import voluptuous as vol
+
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
 
 from .const import DOMAIN
 from .frontend import async_setup_frontend
@@ -11,9 +15,43 @@ STORAGE_ISSUES = (
 )
 
 
+COLLECTION_SCHEMA = vol.Schema({vol.Required("media_content_id"): cv.string})
+REMOVE_SCHEMA = COLLECTION_SCHEMA.extend({vol.Optional("delete_if_past_limit", default=False): cv.boolean})
+
+
+async def _collection_action(call):
+    entry = next(iter(call.hass.config_entries.async_entries(DOMAIN)), None)
+    archive = getattr(entry, "runtime_data", None) if entry and entry.state == ConfigEntryState.LOADED else None
+    if archive is None:
+        raise HomeAssistantError("The Birdfy archive is unavailable")
+    media_id = call.data["media_content_id"]
+    kind = "video" if media_id.lower().endswith(".mp4") else "photo"
+    save = call.service == "save_to_collection"
+    try:
+        result = await archive.async_collection(
+            kind, media_id, save, call.data.get("delete_if_past_limit", False)
+        )
+    except ValueError as err:
+        raise ServiceValidationError("Not a photo or video in the Birdfy archive") from err
+    except FileNotFoundError as err:
+        raise ServiceValidationError("That file is no longer in the archive") from err
+    except FileExistsError as err:
+        raise ServiceValidationError("A file with that name is already there") from err
+    except OSError as err:
+        raise HomeAssistantError("The archive storage is unavailable") from err
+    if result.get("confirm"):
+        raise ServiceValidationError(
+            "The limits would permanently delete this file once it leaves the Collection. "
+            "Set delete_if_past_limit to remove it anyway."
+        )
+
+
 async def async_setup_entry(hass, entry):
     """Load the archive sensor for a single configuration entry."""
     await async_setup_frontend(hass)
+    if not hass.services.has_service(DOMAIN, "save_to_collection"):
+        hass.services.async_register(DOMAIN, "save_to_collection", _collection_action, COLLECTION_SCHEMA)
+        hass.services.async_register(DOMAIN, "remove_from_collection", _collection_action, REMOVE_SCHEMA)
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
     return True
 

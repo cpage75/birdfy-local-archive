@@ -13,7 +13,7 @@ from homeassistant.util import dt as dt_util
 from .const import DEFAULTS, DOMAIN, GIB, SETUP_WARNING_FREE_SPACE
 from .storage import (
     ARCHIVE, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
-    _archive_path, _prune_preview, _storage_available,
+    _archive_path, _collection_usage, _prune_preview, _storage_available,
 )
 
 DAY_PRESETS = (0, 7, 14, 30, 60, 90, 180, 365)
@@ -114,6 +114,22 @@ def _usage(hass):
 
 def _root(kind, mount):
     return _archive_path(VIDEO_ARCHIVE if kind == "video" else ARCHIVE, mount)
+
+
+def _collection_note(kind, mount):
+    """A line on the Collection's size, or "" when it's empty or can't be read."""
+    root = _root(kind, mount)
+    try:
+        if not _storage_available(root):
+            return ""
+        count, size = _collection_usage(root, VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS)
+    except OSError:
+        return ""
+    if not count:
+        return ""
+    noun = ("video" if kind == "video" else "photo") + ("" if count == 1 else "s")
+    return (f"Your Collection holds {count:,} {noun} ({_size(size)}) here. "
+            "The limits never delete them, but they still use free space.")
 
 
 def _free_space(root):
@@ -253,11 +269,14 @@ class _StorageSteps:
         mounts = await self.hass.async_add_executor_job(_mounted_media)
         mount = settings[f"{kind}_media_mount"]
         free = await self.hass.async_add_executor_job(_free_space, _root(kind, mount))
+        space = _space_note(free, mount, nas_hint)
+        if note := await self.hass.async_add_executor_job(_collection_note, kind, mount):
+            space += "\n\n" + note
         return None, self.async_show_form(
             step_id=step,
             data_schema=_schema(settings, kind, mounts),
             errors=errors,
-            description_placeholders={**(placeholders or {}), "space": _space_note(free, mount, nas_hint)},
+            description_placeholders={**(placeholders or {}), "space": space},
         )
 
     async def _check_deletions(self, kind, settings, then, back, previous=None):

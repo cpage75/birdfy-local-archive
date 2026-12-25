@@ -16,6 +16,7 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 - **New species.** The Bird visits card highlights species seen for the first time, compared with every earlier saved visit and your Birdfy account's species collection.
 - **Local photos and videos.** Save photos, videos or both once you turn them on. Each has its own retention period, storage limit and storage location, including a network share.
 - **Motion events (optional).** Also save the photos and videos of events where Birdfy saw motion but identified no bird. They appear in the gallery under **Motion** and never count toward visit statistics.
+- **Your Collection.** Save favourite photos and videos from the gallery to keep them forever. The time and space limits never delete them.
 - **Dashboard cards.** Latest visitor, monthly recap and a media gallery, all with visual editors. No YAML needed.
 
 ## Requirements
@@ -123,6 +124,16 @@ Free space is watched on the disk each archive is saved to, whatever its limits 
 | Below 2 GB | Nothing more is saved until there is more space; the Repairs warning says so |
 
 Deleting by age only happens while the clock looks right: ha-birdfy is connected, the clock has been checked against Birdfy's servers within the last day and agrees to within a day, and it hasn't jumped since. Space limits apply either way.
+
+## Your Collection
+
+Open a photo or video in the gallery card and select **Save to Collection** to keep it forever. Saved files show a star in the gallery.
+
+- **Kept forever:** the time and space limits never delete files in the Collection, and they don't count toward the space limits. They still use disk space, so they count for the free-space checks. The settings screens show how much the Collection holds.
+- **Browsing:** the gallery's **Collection** button shows only saved files. For a separate "My Collection" card, add another gallery card and turn on **Show only my Collection** in its editor.
+- **Removing:** in the full-size view, **Remove from Collection** puts the file back under the limits. If the limits would then delete it, the card says so and asks first, for example: "This photo is older than your 30 day limit, so it will be permanently deleted."
+- **Where it's kept:** in a `collection` folder inside the same archive folder (`birdfy_archive/collection` or `birdfy_archive_videos/collection`, on the same storage), so saving is instant and takes no extra space. If the storage is unavailable, nothing changes.
+- **Actions:** `birdfy_archive.save_to_collection` and `birdfy_archive.remove_from_collection` take a file's `media_content_id`. Removing a file the limits would delete needs `delete_if_past_limit: true`.
 
 ## Storing media on a network share
 

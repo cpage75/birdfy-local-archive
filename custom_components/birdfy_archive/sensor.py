@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import time
 from urllib.parse import urlsplit
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from aiohttp import ClientResponseError
 import voluptuous as vol
@@ -28,9 +28,11 @@ from homeassistant.util import dt as dt_util
 
 from .const import DEFAULTS, DOMAIN, GIB, LOW_FREE_SPACE, STOP_FREE_SPACE
 from .storage import (
-    ARCHIVE, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
-    _archive_files, _archive_path, _prune_media, _require_storage,
-    _storage_available, _storage_free,
+    ARCHIVE, COLLECTION, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
+    _archive_files, _archive_path, _archive_usage, _collected, _collection_files, _is_media_name,
+    _plain_file, _tidy,
+    _collection_usage, _move, _past_limit, _prune_media, _require_storage, _storage_available,
+    _storage_free,
 )
 from .history import (
     PAGE_SIZE, async_cloud_counts, async_cloud_species, async_event_page,
@@ -105,13 +107,28 @@ def _save_photo(root, folder, filename, data):
     _require_storage(root)
     if _storage_free(root) < STOP_FREE_SPACE + len(data):
         raise OSError("Insufficient free archive space")
-    folder.mkdir(parents=True, exist_ok=True)
     target = folder / filename
+    kept = root / COLLECTION / target.relative_to(root)
+    if not (root / COLLECTION).is_symlink() and _plain_file(kept):
+        return str(kept.relative_to(root))  # already saved to the Collection
+    folder.mkdir(parents=True, exist_ok=True)
     if not target.exists():
         temporary = target.with_suffix(target.suffix + ".tmp")
         temporary.write_bytes(data)
         _require_storage(root)
         temporary.replace(target)
+    return str(target.relative_to(root))
+
+
+def _commit_video(root, temporary, target):
+    """Put a finished download in place, unless the same clip is in the Collection."""
+    _require_storage(root)
+    kept = root / COLLECTION / target.relative_to(root)
+    if not (root / COLLECTION).is_symlink() and _plain_file(kept):
+        temporary.unlink(missing_ok=True)
+        _tidy(temporary.parent, root)
+        return str(kept.relative_to(root))
+    temporary.replace(target)
     return str(target.relative_to(root))
 
 
@@ -121,9 +138,20 @@ def _camera_id(serial):
 
 
 def _media_index(root, extensions, photo_root, records, month, date, species, offset, limit,
-                 camera="", camera_names=None, motion=True):
-    """Index actual retained files so expired media is never shown in the gallery."""
-    files = _archive_files(root, extensions)
+                 camera="", camera_names=None, motion=True, collection=""):
+    """Index actual retained files so expired media is never shown in the gallery.
+
+    Collection files are listed among the others, newest first, or alone with
+    collection="only".
+    """
+    kept = _collection_files(root, extensions)
+    if collection == "only":
+        files = kept
+    else:
+        files = sorted(
+            _archive_files(root, extensions) + kept,
+            key=lambda path: str(path.relative_to(root)).removeprefix(COLLECTION + "/"),
+        )
     cameras = set()
     months = set()
     dates = set()
@@ -161,6 +189,7 @@ def _media_index(root, extensions, photo_root, records, month, date, species, of
         time = path.parent.name[:6]
         item = {
             "media_content_id": _media_id(root) + "/" + quote(relative, safe="/"),
+            "collected": relative.startswith(COLLECTION + "/"),
             "species": ", ".join(names),
             "date": day,
             "time": time[:2] + ":" + time[2:4],
@@ -211,13 +240,17 @@ def _room_for(moment, limit, used, count, oldest):
 
 def _prepare_video_file(root, folder, filename):
     _require_storage(root)
-    folder.mkdir(parents=True, exist_ok=True)
     target = folder / filename
+    kept = root / COLLECTION / target.relative_to(root)
+    if not (root / COLLECTION).is_symlink() and _plain_file(kept):
+        return kept, None  # already saved to the Collection
+    folder.mkdir(parents=True, exist_ok=True)
     return target, target.with_suffix(".part")
 
 
 def _write_chunk(root, path, chunk):
     _require_storage(root)
+    path.parent.mkdir(parents=True, exist_ok=True)  # a Collection move may have tidied it away
     with path.open("ab") as output:
         output.write(chunk)
 
@@ -368,6 +401,10 @@ class BirdfyArchiveSensor(SensorEntity):
         self._video_free = None
         self._photo_oldest = None
         self._video_oldest = None
+        # Files in the Collection (count, bytes) by kind, and the lock that keeps the
+        # limits and Collection moves from touching the same file at once.
+        self._collection = {"photo": (0, 0), "video": (0, 0)}
+        self._files_lock = asyncio.Lock()
         # Local time minus the time Birdfy's servers reported, and when that was.
         self._server_skew = None
         self._server_checked = None
@@ -392,9 +429,11 @@ class BirdfyArchiveSensor(SensorEntity):
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
-        await self._store.async_save(self._data)
+        async with self._files_lock:  # let a Collection move finish recording first
+            await self._store.async_save(self._data)
 
-    async def async_media_index(self, kind, month, date, species, offset, limit, camera="", motion=True):
+    async def async_media_index(self, kind, month, date, species, offset, limit, camera="", motion=True,
+                                collection=""):
         """Provide a paginated index of retained media and available filters."""
         root = self._video_root if kind == "video" else self._photo_root
         extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
@@ -412,8 +451,102 @@ class BirdfyArchiveSensor(SensorEntity):
                 }
         return await self._hass.async_add_executor_job(
             _media_index, root, extensions, self._photo_root, records,
-            month, date, species, offset, limit, camera, self._camera_names(), motion
+            month, date, species, offset, limit, camera, self._camera_names(), motion, collection
         )
+
+    def _relative_from_id(self, kind, media_content_id):
+        """The file's place in its archive from a gallery media ID; ValueError if foreign."""
+        root = self._video_root if kind == "video" else self._photo_root
+        prefix = _media_id(root) + "/"
+        if not isinstance(media_content_id, str) or not media_content_id.startswith(prefix):
+            raise ValueError("Not an archive file")
+        relative = unquote(media_content_id[len(prefix):]).removeprefix(COLLECTION + "/")
+        if not _is_media_name(relative, VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS):
+            raise ValueError("Not an archive file")
+        return root, relative
+
+    async def async_collection(self, kind, media_content_id, save, confirm=False):
+        """Save a gallery file to the Collection, or take it back out.
+
+        Taking out a file the limits would then delete needs confirm=True; without it
+        the answer says why, and nothing changes.
+        """
+        root, relative = self._relative_from_id(kind, media_content_id)
+        extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
+        days = self._video_days if kind == "video" else self._photo_days
+        limit = int(self._video_limit_gib * GIB) if kind == "video" else self._photo_limit
+        cutoff = (dt_util.now().date() - timedelta(days=days - 1)).isoformat() if days else None
+        async with self._files_lock:
+            # Where the file really is now, whatever the card last saw.
+            collected = await self._hass.async_add_executor_job(_collected, root, extensions, relative)
+            if save == collected:
+                where = (COLLECTION + "/" + relative) if collected else relative
+                return {"collected": collected, "deleted": False,
+                        "media_content_id": _media_id(root) + "/" + quote(where, safe="/")}
+            if not save and not confirm:
+                reason = await self._hass.async_add_executor_job(
+                    _past_limit, root, extensions, relative, cutoff, limit
+                )
+                if reason:
+                    return {"collected": True, "media_content_id": media_content_id, "confirm": reason,
+                            "days": days, "limit_gib": limit / GIB}
+            await self._hass.async_add_executor_job(_move, root, extensions, relative, save)
+            new = (COLLECTION + "/" + relative) if save else relative
+            old = relative if save else (COLLECTION + "/" + relative)
+            for event in self._data["events"].values():
+                paths = event.get("videos" if kind == "video" else "photos", {})
+                for key, path in paths.items():
+                    if path == old:
+                        paths[key] = new
+            await self._store.async_save(self._data)
+            deleted = False
+            try:
+                if save:
+                    # Counted once, in the Collection: refresh the figures without deleting.
+                    usage = await self._hass.async_add_executor_job(_archive_usage, root, extensions)
+                    if kind == "video":
+                        self._video_bytes, self._video_count, self._video_oldest = usage
+                    else:
+                        self._photo_bytes, self._photo_count, self._photo_oldest = usage
+                else:
+                    # Under the limits again: apply them now, so a confirmed removal deletes it.
+                    if kind == "video":
+                        await self._prune_videos_locked(cutoff, limit)
+                    else:
+                        await self._prune_photos_locked(cutoff)
+                    deleted = (
+                        await self._hass.async_add_executor_job(_storage_available, root)
+                        and not await self._hass.async_add_executor_job((root / relative).exists)
+                    )
+            except OSError:
+                pass  # the next scan applies the limits and refreshes the figures
+            pending_clock = bool(
+                not save and not deleted and cutoff and relative.split("/", 1)[0] < cutoff
+                and not self._clock_ok()
+            )
+            await self._refresh_collection_locked()
+        self._update_summary()
+        self.async_write_ha_state()
+        return {
+            "collected": save,
+            "deleted": deleted,
+            "pending_clock": pending_clock,
+            "media_content_id": None if deleted else _media_id(root) + "/" + quote(new, safe="/"),
+        }
+
+    async def _refresh_collection(self):
+        async with self._files_lock:  # one consistent count, never one from before a move
+            await self._refresh_collection_locked()
+
+    async def _refresh_collection_locked(self):
+        for kind, root, extensions in (
+            ("photo", self._photo_root, PHOTO_EXTENSIONS),
+            ("video", self._video_root, VIDEO_EXTENSIONS),
+        ):
+            with suppress(OSError):
+                self._collection[kind] = await self._hass.async_add_executor_job(
+                    _collection_usage, root, extensions
+                )
 
     def _camera_names(self):
         """Camera names by camera ID, from ha-birdfy, remembered while it is offline."""
@@ -493,6 +626,9 @@ class BirdfyArchiveSensor(SensorEntity):
             "photo_enabled": self._save_photos,
             "photo_storage_available": self._photo_available,
             "photos_on_disk": self._photo_count,
+            "collection_photos": self._collection["photo"][0],
+            "collection_videos": self._collection["video"][0],
+            "collection_bytes": self._collection["photo"][1] + self._collection["video"][1],
             "photo_bytes": self._photo_bytes,
             "photo_retention_days": self._photo_days,
             "photo_storage_limit_gib": self._photo_limit / 1024**3,
@@ -883,11 +1019,16 @@ class BirdfyArchiveSensor(SensorEntity):
             )
             if self._update_storage_issues(video_enabled):
                 await self._store.async_save(self._data)
+            await self._refresh_collection()
             self._update_summary()
             self.async_write_ha_state()
 
     async def _prune_photos(self, cutoff):
         """Apply the photo limits and refresh the space figures."""
+        async with self._files_lock:
+            await self._prune_photos_locked(cutoff)
+
+    async def _prune_photos_locked(self, cutoff):
         self._photo_bytes, self._photo_count, self._photo_oldest = await self._hass.async_add_executor_job(
             _prune_media, self._photo_root, PHOTO_EXTENSIONS, self._age_cutoff(cutoff), self._photo_limit
         )
@@ -895,6 +1036,10 @@ class BirdfyArchiveSensor(SensorEntity):
 
     async def _prune_videos(self, cutoff, limit):
         """Apply the video limits and refresh the space figures."""
+        async with self._files_lock:
+            await self._prune_videos_locked(cutoff, limit)
+
+    async def _prune_videos_locked(self, cutoff, limit):
         self._video_bytes, self._video_count, self._video_oldest = await self._hass.async_add_executor_job(
             _prune_media, self._video_root, VIDEO_EXTENSIONS, self._age_cutoff(cutoff), limit
         )
@@ -1073,9 +1218,10 @@ class BirdfyArchiveSensor(SensorEntity):
                 continue
             # Storage errors propagate: a disconnected share must not count
             # against the photo, and the scan pauses until it returns.
-            relative = await self._hass.async_add_executor_job(
-                _save_photo, self._photo_root, folder, photo_key + extension, data
-            )
+            async with self._files_lock:
+                relative = await self._hass.async_add_executor_job(
+                    _save_photo, self._photo_root, folder, photo_key + extension, data
+                )
             record["photos"][photo_key] = relative
             changed = True
         if not failures and len(record["photos"]) >= max(1, event.picture_count):
@@ -1119,13 +1265,14 @@ class BirdfyArchiveSensor(SensorEntity):
             key = hashlib.sha256(parsed.path.encode()).hexdigest()[:16]
             if key in archived:
                 continue
-            target, temporary = await self._hass.async_add_executor_job(
-                _prepare_video_file, self._video_root, folder, key + ".mp4"
-            )
-            if await self._hass.async_add_executor_job(target.is_file):
-                archived[key] = str(target.relative_to(self._video_root))
-                saved = True
-                continue
+            async with self._files_lock:
+                target, temporary = await self._hass.async_add_executor_job(
+                    _prepare_video_file, self._video_root, folder, key + ".mp4"
+                )
+                if temporary is None or await self._hass.async_add_executor_job(target.is_file):
+                    archived[key] = str(target.relative_to(self._video_root))
+                    saved = True
+                    continue
             await self._hass.async_add_executor_job(_require_storage, self._video_root)
             await self._hass.async_add_executor_job(temporary.unlink, True)
             size = 0
@@ -1155,9 +1302,10 @@ class BirdfyArchiveSensor(SensorEntity):
                         await self._hass.async_add_executor_job(_write_chunk, self._video_root, temporary, chunk)
                     else:
                         if size and (not response.content_length or size == response.content_length):
-                            await self._hass.async_add_executor_job(_require_storage, self._video_root)
-                            await self._hass.async_add_executor_job(temporary.replace, target)
-                            archived[key] = str(target.relative_to(self._video_root))
+                            async with self._files_lock:
+                                archived[key] = await self._hass.async_add_executor_job(
+                                    _commit_video, self._video_root, temporary, target
+                                )
                             saved = True
                             await self._prune_videos(cutoff, limit)
             except ClientResponseError as err:

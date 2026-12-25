@@ -154,5 +154,31 @@
       "title": "Birdfy {archive} storage unavailable",
       "description": "{location} has been unavailable for more than a day, so no {archive} are being saved. Check the share in Settings › System › Storage. Saving resumes by itself once it's back. Birdfy removes older media from its cloud over time, so media from the time it was unavailable may not be saved."
     }
+  },
+  "services": {
+    "save_to_collection": {
+      "name": "Save to Collection",
+      "description": "Keeps a saved photo or video forever: the time and space limits never delete files in the Collection.",
+      "fields": {
+        "media_content_id": {
+          "name": "Media",
+          "description": "The photo or video's media ID, as the media browser or the gallery card gives it."
+        }
+      }
+    },
+    "remove_from_collection": {
+      "name": "Remove from Collection",
+      "description": "Puts a photo or video back under the time and space limits.",
+      "fields": {
+        "media_content_id": {
+          "name": "Media",
+          "description": "The photo or video's media ID in the Collection."
+        },
+        "delete_if_past_limit": {
+          "name": "Delete if past a limit",
+          "description": "Remove it even if the limits will then permanently delete it. Without this, such a file stays in the Collection."
+        }
+      }
+    }
   }
 }
