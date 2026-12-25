@@ -78,7 +78,10 @@ type: custom:birdfy-archive-latest
 
 ```yaml
 type: custom:birdfy-archive-recap
+rows: 8   # species to show; 0 shows all
 ```
+
+To keep the recap card small, set **Species to show** (next to Statistics layout in the editor). The card lists that many species, and a **Show all** link expands the rest in place. It applies to the species breakdown and the Birdfy species collection.
 
 ```yaml
 type: custom:birdfy-archive-media-card
@@ -165,6 +168,7 @@ Include these in your backups. Home Assistant's backups include the media folder
 - **The history import** pages through your Birdfy event history in the background, and resumes after a restart.
 - **Downloads** are paced, newest first, with larger batches while an import is catching up. Once a space limit is full, only visits newer than the oldest saved file are downloaded, so nothing is downloaded just to be deleted; raising the limit fetches the others while Birdfy still serves them. Downloads stop when less than 2 GB of free space remains.
 - **Motion events.** With **Save motion events** on, events where Birdfy identified no bird are saved with their photos and videos, if photo or video saving is on, using the same retention and storage limits as visits. They are kept out of every visit, species and per-camera statistic; the archive sensor reports them separately as `motion_events`. Turning the setting on also reads the history import range once more to find past motion events; visits already saved are not duplicated. If Birdfy identifies a bird later, the event becomes a normal visit.
+- **Unfinished downloads.** Files are written under a temporary name and renamed once complete, so a restart or crash never leaves a broken photo or video. Anything a restart cut off is downloaded again in full, and the leftover temporary files are removed when Birdfy Local Archive starts.
 - **Unavailable media.** Birdfy removes old media from its cloud over time, so older photos and videos can only be saved while Birdfy still serves them. When Birdfy refuses a visit's media five times in a row, the archive stops requesting it. Timeouts, rate limiting and storage problems are retried. A video larger than the whole video storage limit is skipped.
 - **Cameras** are identified by a short ID derived from the serial number, so serial numbers never appear in entity attributes or on the cards. Camera names come from ha-birdfy and are remembered while it is offline. The per-camera and month-by-month statistics are not written to the recorder database, to keep it small.
 - **History is permanent.** Each visit's date, time, species and camera are kept forever, separately from the media, so every statistic, including all time, stays complete after photos and videos are removed by retention or storage limits.

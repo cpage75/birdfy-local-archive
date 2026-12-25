@@ -288,3 +288,47 @@ def _delete_saved(root, extensions, collection):
             raise PartlyDeleted(count, size) from err
         raise
     return count, size
+
+
+def _leftovers(root):
+    """Unfinished downloads in the archive's own visit folders.
+
+    Photos are written as "<16 hex>.<ext>.tmp" and videos as "<16 hex>.part" before
+    being renamed; a restart or crash can leave one behind.
+    """
+    _require_storage(root)
+    photos = "|".join(re.escape(extension[1:]) for extension in sorted(PHOTO_EXTENSIONS))
+    unfinished = re.compile(rf"[a-f0-9]{{16}}(?:\.(?:{photos})\.tmp|\.part)")
+    found = []
+    for path in root.glob("*/*/*"):
+        parts = path.relative_to(root).parts
+        if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", parts[0])
+                and re.fullmatch(r"\d{6}_[A-Za-z0-9_-]+_[a-f0-9]{12}", parts[1])
+                and unfinished.fullmatch(parts[2])):
+            continue
+        if _plain_file(path):
+            found.append(path)
+    return found
+
+
+def _remove_leftovers(root):
+    """Remove unfinished downloads left by a restart; returns (count, bytes, skipped).
+
+    Raises OSError if the storage itself stops answering; a single file that can't be
+    removed (no permission, say) is skipped and counted so the rest still go.
+    """
+    count = size = skipped = 0
+    for path in _leftovers(root):
+        _require_storage(root)
+        try:
+            length = path.stat().st_size
+            path.unlink()
+        except OSError as err:
+            _require_storage(root)  # storage gone: let the caller try again later
+            if not isinstance(err, FileNotFoundError):
+                skipped += 1
+            continue
+        count += 1
+        size += length
+        _tidy(path.parent, root)
+    return count, size, skipped

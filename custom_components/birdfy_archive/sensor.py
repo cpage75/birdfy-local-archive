@@ -30,7 +30,7 @@ from .const import DEFAULTS, DOMAIN, GIB, LOW_FREE_SPACE, STOP_FREE_SPACE
 from .storage import (
     ARCHIVE, COLLECTION, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
     _archive_files, _archive_path, _archive_usage, _collected, _collection_files, _is_media_name,
-    PartlyDeleted, _delete_saved, _plain_file, _tidy,
+    PartlyDeleted, _delete_saved, _plain_file, _remove_leftovers, _tidy,
     _collection_usage, _move, _past_limit, _prune_media, _require_storage, _storage_available,
     _storage_free,
 )
@@ -120,9 +120,16 @@ def _save_photo(root, folder, filename, data):
     return str(target.relative_to(root))
 
 
-def _commit_video(root, temporary, target):
-    """Put a finished download in place, unless the same clip is in the Collection."""
+def _commit_video(root, temporary, target, size=None):
+    """Put a finished download in place, unless the same clip is in the Collection.
+
+    With size, the file on disk must be exactly that long; if not, it's discarded and
+    None returned, so the clip is downloaded again later.
+    """
     _require_storage(root)
+    if size is not None and temporary.stat().st_size != size:
+        temporary.unlink(missing_ok=True)
+        return None
     kept = root / COLLECTION / target.relative_to(root)
     if not (root / COLLECTION).is_symlink() and _plain_file(kept):
         temporary.unlink(missing_ok=True)
@@ -407,6 +414,8 @@ class BirdfyArchiveSensor(SensorEntity):
         # Archives measured since their figures were last recorded for the removal notice.
         self._measured = set()
         self._deleting_media = 0
+        # Archives whose unfinished downloads from before this start were removed.
+        self._leftovers_cleared = set()
         self._files_lock = asyncio.Lock()
         # Local time minus the time Birdfy's servers reported, and when that was.
         self._server_skew = None
@@ -1018,6 +1027,7 @@ class BirdfyArchiveSensor(SensorEntity):
         try:
             self._photo_available = await self._hass.async_add_executor_job(_storage_available, self._photo_root)
             self._video_available = await self._hass.async_add_executor_job(_storage_available, self._video_root)
+            await self._clear_leftovers()
             photo_low = True
             if self._photo_available:
                 try:
@@ -1047,6 +1057,7 @@ class BirdfyArchiveSensor(SensorEntity):
                     except OSError as err:
                         # Storage unavailable or nearly full: stop until the next scan.
                         _LOGGER.warning("Could not archive a Birdfy visit: %s", type(err).__name__)
+                        self._leftovers_cleared.discard("photo")  # it may have left a file
                         await self._store.async_save(self._data)
                         break
                     except (TimeoutError, ValueError) as err:
@@ -1098,6 +1109,7 @@ class BirdfyArchiveSensor(SensorEntity):
                         raise
                     except OSError as err:
                         _LOGGER.warning("Birdfy video archive failed: %s", type(err).__name__)
+                        self._leftovers_cleared.discard("video")  # it may have left a file
                         await self._store.async_save(self._data)
                         break
                     except Exception as err:
@@ -1130,6 +1142,38 @@ class BirdfyArchiveSensor(SensorEntity):
         """Apply the photo limits and refresh the space figures."""
         async with self._files_lock:
             await self._prune_photos_locked(cutoff)
+
+    async def _clear_leftovers(self):
+        """Once per start and archive, before its first download: remove unfinished files.
+
+        Nothing downloads to an archive before this has run for it, so every temporary
+        file found is from before this start.
+        """
+        for kind, root, available in (
+            ("photo", self._photo_root, self._photo_available),
+            ("video", self._video_root, self._video_available),
+        ):
+            if not available:
+                # Clean it again when it's back: a download it lost may have left a file.
+                self._leftovers_cleared.discard(kind)
+                continue
+            if kind in self._leftovers_cleared:
+                continue
+            try:
+                async with self._files_lock:
+                    count, size, skipped = await self._locked_job(_remove_leftovers, root)
+            except OSError:
+                # The storage stopped answering: treat it as unavailable for this scan.
+                if kind == "video":
+                    self._video_available = False
+                else:
+                    self._photo_available = False
+                continue
+            self._leftovers_cleared.add(kind)
+            if count:
+                _LOGGER.info("Removed %s unfinished Birdfy %s download(s), %s bytes", count, kind, size)
+            if skipped:
+                _LOGGER.warning("Couldn't remove %s unfinished Birdfy %s download(s) in %s", skipped, kind, root)
 
     async def _locked_job(self, func, *args):
         """Run file work held under the lock; if cancelled, wait for the disk work to end.
@@ -1386,7 +1430,7 @@ class BirdfyArchiveSensor(SensorEntity):
             if key in archived:
                 continue
             async with self._files_lock:
-                target, temporary = await self._hass.async_add_executor_job(
+                target, temporary = await self._locked_job(
                     _prepare_video_file, self._video_root, folder, key + ".mp4"
                 )
                 if temporary is None or await self._hass.async_add_executor_job(target.is_file):
@@ -1394,7 +1438,7 @@ class BirdfyArchiveSensor(SensorEntity):
                     saved = True
                     continue
             await self._hass.async_add_executor_job(_require_storage, self._video_root)
-            await self._hass.async_add_executor_job(temporary.unlink, True)
+            await self._locked_job(temporary.unlink, True)
             size = 0
             try:
                 async with session.get(url, timeout=180) as response:
@@ -1419,22 +1463,24 @@ class BirdfyArchiveSensor(SensorEntity):
                         )
                         if free < STOP_FREE_SPACE + len(chunk):
                             break
-                        await self._hass.async_add_executor_job(_write_chunk, self._video_root, temporary, chunk)
+                        await self._locked_job(_write_chunk, self._video_root, temporary, chunk)
                     else:
                         if size and (not response.content_length or size == response.content_length):
                             async with self._files_lock:
-                                archived[key] = await self._locked_job(
-                                    _commit_video, self._video_root, temporary, target
+                                committed = await self._locked_job(
+                                    _commit_video, self._video_root, temporary, target, size
                                 )
-                            saved = True
-                            await self._prune_videos(cutoff, limit)
+                            if committed:
+                                archived[key] = committed
+                                saved = True
+                                await self._prune_videos(cutoff, limit)
             except ClientResponseError as err:
                 if not _media_gone(err):
                     raise
                 gone += 1
             finally:
                 if await self._hass.async_add_executor_job(_storage_available, self._video_root):
-                    await self._hass.async_add_executor_job(temporary.unlink, True)
+                    await self._locked_job(temporary.unlink, True)
         if too_large:
             record["video_too_large"] = too_large
         if len(archived) + too_large >= len(urls):
