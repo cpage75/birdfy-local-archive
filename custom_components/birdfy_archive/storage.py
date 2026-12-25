@@ -130,10 +130,21 @@ def _collection_files(root, extensions):
     return _archive_files(root, extensions, root / COLLECTION)
 
 
+def _sizes(root, files):
+    """(file, size) for files still there: one removed meanwhile is just skipped."""
+    found = []
+    for path in files:
+        try:
+            found.append((path, path.stat().st_size))
+        except FileNotFoundError:
+            _require_storage(root)  # gone because the storage went: that's an error
+    return found
+
+
 def _collection_usage(root, extensions):
     """How many files the Collection holds, and how many bytes."""
-    files = _collection_files(root, extensions)
-    return len(files), sum(path.stat().st_size for path in files)
+    found = _sizes(root, _collection_files(root, extensions))
+    return len(found), sum(size for _, size in found)
 
 
 def _checked_collection(root, extensions, relative):
@@ -165,8 +176,8 @@ def _collected(root, extensions, relative):
 
 def _archive_usage(root, extensions):
     """Bytes and number of files under the limits, and when the oldest was taken."""
-    files = _archive_files(root, extensions)
-    return sum(path.stat().st_size for path in files), len(files), _moment(files[0]) if files else None
+    found = _sizes(root, _archive_files(root, extensions))
+    return sum(size for _, size in found), len(found), _moment(found[0][0]) if found else None
 
 
 def _tidy(folder, stop):
@@ -226,3 +237,54 @@ def _past_limit(root, extensions, relative, cutoff, limit):
             return "space"
         total -= kept
     return None
+
+
+def _deletable(root, extensions, collection):
+    """The saved files Delete saved media would remove, with or without the Collection."""
+    files = _archive_files(root, extensions)
+    if collection:
+        files += _collection_files(root, extensions)
+    return files
+
+
+def _delete_preview(root, extensions, collection):
+    """How many files, and how many bytes, Delete saved media would remove."""
+    found = _sizes(root, _deletable(root, extensions, collection))
+    return len(found), sum(size for _, size in found)
+
+
+class PartlyDeleted(OSError):
+    """The storage stopped answering partway: some files were already deleted."""
+
+    def __init__(self, count, size):
+        super().__init__("Archive storage became unavailable while deleting")
+        self.count = count
+        self.size = size
+
+
+def _delete_saved(root, extensions, collection):
+    """Permanently delete the archive's own saved files; returns (count, bytes).
+
+    Only files whose folder and name match what the archive writes are removed, and
+    the folders left empty. Anything else in those folders stays. A file removed
+    meanwhile is skipped; if the storage stops answering partway, PartlyDeleted says
+    how much was already gone.
+    """
+    count = size = 0
+    try:
+        for path in _deletable(root, extensions, collection):
+            _require_storage(root)
+            try:
+                length = path.stat().st_size
+                path.unlink()
+            except FileNotFoundError:
+                _require_storage(root)
+                continue
+            count += 1
+            size += length
+            _tidy(path.parent, root / COLLECTION if COLLECTION in path.relative_to(root).parts[:1] else root)
+    except OSError as err:
+        if count:
+            raise PartlyDeleted(count, size) from err
+        raise
+    return count, size

@@ -30,7 +30,7 @@ from .const import DEFAULTS, DOMAIN, GIB, LOW_FREE_SPACE, STOP_FREE_SPACE
 from .storage import (
     ARCHIVE, COLLECTION, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
     _archive_files, _archive_path, _archive_usage, _collected, _collection_files, _is_media_name,
-    _plain_file, _tidy,
+    PartlyDeleted, _delete_saved, _plain_file, _tidy,
     _collection_usage, _move, _past_limit, _prune_media, _require_storage, _storage_available,
     _storage_free,
 )
@@ -404,6 +404,9 @@ class BirdfyArchiveSensor(SensorEntity):
         # Files in the Collection (count, bytes) by kind, and the lock that keeps the
         # limits and Collection moves from touching the same file at once.
         self._collection = {"photo": (0, 0), "video": (0, 0)}
+        # Archives measured since their figures were last recorded for the removal notice.
+        self._measured = set()
+        self._deleting_media = 0
         self._files_lock = asyncio.Lock()
         # Local time minus the time Birdfy's servers reported, and when that was.
         self._server_skew = None
@@ -503,11 +506,7 @@ class BirdfyArchiveSensor(SensorEntity):
             try:
                 if save:
                     # Counted once, in the Collection: refresh the figures without deleting.
-                    usage = await self._hass.async_add_executor_job(_archive_usage, root, extensions)
-                    if kind == "video":
-                        self._video_bytes, self._video_count, self._video_oldest = usage
-                    else:
-                        self._photo_bytes, self._photo_count, self._photo_oldest = usage
+                    await self._measure(kind)
                 else:
                     # Under the limits again: apply them now, so a confirmed removal deletes it.
                     if kind == "video":
@@ -525,6 +524,8 @@ class BirdfyArchiveSensor(SensorEntity):
                 and not self._clock_ok()
             )
             await self._refresh_collection_locked()
+            if self._record_usage():
+                await self._store.async_save(self._data)
         self._update_summary()
         self.async_write_ha_state()
         return {
@@ -533,6 +534,102 @@ class BirdfyArchiveSensor(SensorEntity):
             "pending_clock": pending_clock,
             "media_content_id": None if deleted else _media_id(root) + "/" + quote(new, safe="/"),
         }
+
+    async def async_delete_media(self, roots, collection):
+        """Permanently delete saved photos and/or videos, the Collection only if asked.
+
+        roots maps each kind to the folder the user was shown; a kind whose folder has
+        changed since is left alone. Returns, by kind, a dict with status ("deleted",
+        "partly", "unreachable" or "moved"), count and bytes. Visit records keep their
+        entries, so deleted files are not downloaded again.
+        """
+        self._deleting_media += 1
+        try:
+            return await self._delete_media(roots, collection)
+        finally:
+            self._deleting_media -= 1
+
+    async def _delete_media(self, roots, collection):
+        # Stop a running scan first, so a download in progress can't land afterwards.
+        if self._task and not self._task.done():
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+        results = {}
+        async with self._files_lock:
+            for kind, expected in roots.items():
+                root = self._video_root if kind == "video" else self._photo_root
+                extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
+                if str(root) != str(expected):
+                    results[kind] = {"status": "moved", "count": 0, "bytes": 0}
+                    continue
+                try:
+                    count, size = await self._locked_job(_delete_saved, root, extensions, collection)
+                    results[kind] = {"status": "deleted", "count": count, "bytes": size}
+                except PartlyDeleted as err:
+                    results[kind] = {"status": "partly", "count": err.count, "bytes": err.size}
+                except OSError:
+                    results[kind] = {"status": "unreachable", "count": 0, "bytes": 0}
+                    continue  # don't keep knocking on storage that isn't answering
+                await self._measure(kind)
+            await self._refresh_collection_locked()
+            if self._record_usage():
+                await self._store.async_save(self._data)
+            # Check both archives now, so the warnings below go by what's true now.
+            self._photo_available = await self._hass.async_add_executor_job(_storage_available, self._photo_root)
+            self._video_available = await self._hass.async_add_executor_job(_storage_available, self._video_root)
+        # Space was freed: let the free-space warnings catch up now.
+        self._storage_low = (
+            (self._save_photos and self._photo_available and self._photo_free is not None
+             and self._photo_free < STOP_FREE_SPACE)
+            or (self._save_videos and self._video_available and self._video_free is not None
+                and self._video_free < STOP_FREE_SPACE)
+        )
+        if self._update_storage_issues(self._save_videos):
+            await self._store.async_save(self._data)
+        self._update_summary()
+        self.async_write_ha_state()
+        return results
+
+    async def _measure(self, kind):
+        """Re-measure one archive without deleting anything (inside the lock)."""
+        root = self._video_root if kind == "video" else self._photo_root
+        extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
+        try:
+            usage = await self._hass.async_add_executor_job(_archive_usage, root, extensions)
+            free = await self._hass.async_add_executor_job(_storage_free, root)
+        except OSError:
+            return
+        if kind == "video":
+            self._video_bytes, self._video_count, self._video_oldest = usage
+            self._video_free = free
+            self._video_available = True
+        else:
+            self._photo_bytes, self._photo_count, self._photo_oldest = usage
+            self._photo_free = free
+            self._photo_available = True
+        self._measured.add(kind)
+
+    def _record_usage(self):
+        """Remember where media is and how much, for the notice shown on removal.
+
+        Returns whether it changed. Removal can't wait on a share that's offline, so
+        it uses these figures rather than measuring. Only archives actually measured
+        since the last record are updated: an offline share keeps its last figures.
+        """
+        recorded = self._data.get("usage")
+        usage = dict(recorded) if isinstance(recorded, dict) else {}
+        for kind in self._measured:
+            count, size = (self._video_count, self._video_bytes) if kind == "video" else (
+                self._photo_count, self._photo_bytes)
+            kept, kept_size = self._collection[kind]
+            root = self._video_root if kind == "video" else self._photo_root
+            usage[kind] = {"location": str(root), "count": count + kept, "bytes": size + kept_size}
+        self._measured = set()
+        if self._data.get("usage") == usage:
+            return False
+        self._data["usage"] = usage
+        return True
 
     async def _refresh_collection(self):
         async with self._files_lock:  # one consistent count, never one from before a move
@@ -543,10 +640,12 @@ class BirdfyArchiveSensor(SensorEntity):
             ("photo", self._photo_root, PHOTO_EXTENSIONS),
             ("video", self._video_root, VIDEO_EXTENSIONS),
         ):
-            with suppress(OSError):
+            try:
                 self._collection[kind] = await self._hass.async_add_executor_job(
                     _collection_usage, root, extensions
                 )
+            except OSError:
+                self._measured.discard(kind)  # half a measurement isn't one
 
     def _camera_names(self):
         """Camera names by camera ID, from ha-birdfy, remembered while it is offline."""
@@ -559,6 +658,8 @@ class BirdfyArchiveSensor(SensorEntity):
 
     @callback
     def _schedule(self, _now):
+        if self._deleting_media:
+            return  # no scan, and so no downloads, while saved media is being deleted
         if self._task is None or self._task.done():
             self._task = self._hass.async_create_task(self._scan())
 
@@ -1020,6 +1121,8 @@ class BirdfyArchiveSensor(SensorEntity):
             if self._update_storage_issues(video_enabled):
                 await self._store.async_save(self._data)
             await self._refresh_collection()
+            if self._record_usage():
+                await self._store.async_save(self._data)
             self._update_summary()
             self.async_write_ha_state()
 
@@ -1028,11 +1131,27 @@ class BirdfyArchiveSensor(SensorEntity):
         async with self._files_lock:
             await self._prune_photos_locked(cutoff)
 
+    async def _locked_job(self, func, *args):
+        """Run file work held under the lock; if cancelled, wait for the disk work to end.
+
+        Cancelling only stops the wait, not the worker thread: without this, the lock
+        would be released while the thread is still deleting or writing files.
+        """
+        job = self._hass.async_add_executor_job(func, *args)
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            while not job.done():  # a second cancel mustn't end the wait early either
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(job)
+            raise
+
     async def _prune_photos_locked(self, cutoff):
-        self._photo_bytes, self._photo_count, self._photo_oldest = await self._hass.async_add_executor_job(
+        self._photo_bytes, self._photo_count, self._photo_oldest = await self._locked_job(
             _prune_media, self._photo_root, PHOTO_EXTENSIONS, self._age_cutoff(cutoff), self._photo_limit
         )
         self._photo_free = await self._hass.async_add_executor_job(_storage_free, self._photo_root)
+        self._measured.add("photo")
 
     async def _prune_videos(self, cutoff, limit):
         """Apply the video limits and refresh the space figures."""
@@ -1040,10 +1159,11 @@ class BirdfyArchiveSensor(SensorEntity):
             await self._prune_videos_locked(cutoff, limit)
 
     async def _prune_videos_locked(self, cutoff, limit):
-        self._video_bytes, self._video_count, self._video_oldest = await self._hass.async_add_executor_job(
+        self._video_bytes, self._video_count, self._video_oldest = await self._locked_job(
             _prune_media, self._video_root, VIDEO_EXTENSIONS, self._age_cutoff(cutoff), limit
         )
         self._video_free = await self._hass.async_add_executor_job(_storage_free, self._video_root)
+        self._measured.add("video")
 
     def _age_cutoff(self, cutoff):
         """The cutoff for deleting by age, or None while the clock may be wrong.
@@ -1219,7 +1339,7 @@ class BirdfyArchiveSensor(SensorEntity):
             # Storage errors propagate: a disconnected share must not count
             # against the photo, and the scan pauses until it returns.
             async with self._files_lock:
-                relative = await self._hass.async_add_executor_job(
+                relative = await self._locked_job(
                     _save_photo, self._photo_root, folder, photo_key + extension, data
                 )
             record["photos"][photo_key] = relative
@@ -1303,7 +1423,7 @@ class BirdfyArchiveSensor(SensorEntity):
                     else:
                         if size and (not response.content_length or size == response.content_length):
                             async with self._files_lock:
-                                archived[key] = await self._hass.async_add_executor_job(
+                                archived[key] = await self._locked_job(
                                     _commit_video, self._video_root, temporary, target
                                 )
                             saved = True

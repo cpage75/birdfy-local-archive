@@ -75,7 +75,8 @@
         "menu_options": {
           "photos": "Photo storage and retention",
           "videos": "Video storage and retention",
-          "history": "History import"
+          "history": "History import",
+          "delete_media": "Delete saved media"
         }
       },
       "photos": {
@@ -131,14 +132,41 @@
           "apply_limits": "Delete them and save the new limits",
           "cancel_limits": "Go back without saving"
         }
+      },
+      "delete_media": {
+        "title": "Delete saved media",
+        "description": "{photos}\n\n{videos}\n\nChoose what to delete. Deleted files can't be recovered, and they aren't downloaded again. Your visit history and statistics are kept.",
+        "data": {
+          "delete_photos": "Delete saved photos",
+          "delete_videos": "Delete saved videos",
+          "delete_collection": "Also delete my Collection"
+        },
+        "data_description": {
+          "delete_collection": "Off: photos and videos in your Collection are kept. On: the Collection's files for the media you ticked above are deleted too."
+        }
+      },
+      "confirm_delete": {
+        "title": "Permanently delete saved media?",
+        "description": "This permanently deletes {amount}.{kept} This can't be undone.",
+        "menu_options": {
+          "delete_now": "Delete permanently",
+          "delete_cancel": "Go back"
+        }
       }
     },
     "error": {
       "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options.",
-      "storage_unreadable": "The saved media at this location can't be read right now, so it isn't possible to check what the new limits would delete. Try again later, or choose another location."
+      "storage_unreadable": "The saved media at this location can't be read right now, so it isn't possible to check what the new limits would delete. Try again later, or choose another location.",
+      "nothing_selected": "Choose photos, videos or both.",
+      "nothing_to_delete": "There are no saved files to delete.",
+      "delete_unreadable": "The selected storage can't be read right now, so nothing can be deleted there. Try again once it's available."
     },
     "abort": {
-      "nothing_to_confirm": "There's nothing left to confirm. Open the settings again."
+      "nothing_to_confirm": "There's nothing left to confirm. Open the settings again.",
+      "media_deleted": "Deleted {deleted}.",
+      "media_partly_deleted": "Deleted {deleted}. {problems}",
+      "archive_not_loaded": "Birdfy Local Archive isn't running right now, so nothing was deleted. Try again once it has started.",
+      "media_not_deleted": "Nothing was deleted. {problems}"
     }
   },
   "issues": {

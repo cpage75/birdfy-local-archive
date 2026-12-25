@@ -46,7 +46,7 @@ On Home Assistant 2026.10 or earlier, add the same link in HACS under **Custom r
 2. Choose whether to save photos and videos, where to keep them, how long to keep them, and whether to import earlier visits.
 3. Refresh your browser. The dashboard cards are registered automatically.
 
-To change settings later, choose **Configure** on the integration and pick **Photo storage and retention**, **Video storage and retention** or **History import**.
+To change settings later, choose **Configure** on the integration and pick **Photo storage and retention**, **Video storage and retention**, **History import** or **Delete saved media**.
 
 ## Dashboard cards
 
@@ -151,7 +151,13 @@ To move existing media to a new location, copy the `birdfy_archive` and/or `bird
 | Videos | `/media/birdfy_archive_videos` (or the chosen share) |
 | Visit history | `/config/.storage/birdfy_archive.history` |
 
-Include these in your backups.
+Include these in your backups. Home Assistant's backups include the media folder (but not network shares) when it's selected, so saved photos and videos can make backups much larger.
+
+## Deleting saved media and removing the integration
+
+- **Turning saving off** stops new downloads and leaves saved files where they are; the limits still apply to them.
+- **Delete saved media**, in the archive's settings, permanently deletes saved photos, videos or both. Files in your Collection are kept unless you also tick **Also delete my Collection**. It shows what each archive holds and asks for confirmation first. Your visit history and statistics are kept, and deleted files aren't downloaded again.
+- **Removing the integration** never deletes saved media, because Home Assistant can't ask anything during removal and people sometimes remove and add an integration again to fix a problem. A notification says where the files are and how much space they used when last measured. To delete them first, use **Delete saved media** before removing the integration. The visit history file is kept too, so adding the integration again picks up where it left off, and files already saved, including your Collection, aren't downloaded again.
 
 ## How it works
 

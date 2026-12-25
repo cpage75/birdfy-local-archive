@@ -5,7 +5,7 @@ import re
 import shutil
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow, OptionsFlowWithReload
+from homeassistant.config_entries import ConfigEntryState, ConfigFlow, OptionsFlowWithReload
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.util import dt as dt_util
@@ -13,7 +13,7 @@ from homeassistant.util import dt as dt_util
 from .const import DEFAULTS, DOMAIN, GIB, SETUP_WARNING_FREE_SPACE
 from .storage import (
     ARCHIVE, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
-    _archive_path, _collection_usage, _prune_preview, _storage_available,
+    _archive_path, _collection_usage, _delete_preview, _prune_preview, _storage_available,
 )
 
 DAY_PRESETS = (0, 7, 14, 30, 60, 90, 180, 365)
@@ -112,6 +112,44 @@ def _usage(hass):
     }
 
 
+def _saved_summary(settings):
+    """What each archive holds now, outside and inside the Collection, for the delete step.
+
+    By kind: ((count, bytes) outside, (count, bytes) Collection), or None if unreadable.
+    """
+    result = {}
+    for kind in ("photo", "video"):
+        root = _root(kind, settings[f"{kind}_media_mount"])
+        extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
+        if root.parent == ARCHIVE.parent and not root.parent.exists():
+            result[kind] = ((0, 0), (0, 0))  # no local media folder: nothing saved there
+            continue
+        try:
+            if not _storage_available(root):
+                result[kind] = None
+                continue
+            result[kind] = (_delete_preview(root, extensions, False), _collection_usage(root, extensions))
+        except OSError:
+            result[kind] = None
+    return result
+
+
+def _amount(kind, count, size):
+    noun = ("video" if kind == "video" else "photo") + ("" if count == 1 else "s")
+    return f"{count:,} {noun} ({_size(size)})" if count else f"no {noun}"
+
+
+def _summary_line(kind, summary):
+    label = "Videos" if kind == "video" else "Photos"
+    if summary is None:
+        return f"{label}: the storage can't be read right now."
+    (count, size), (kept, kept_size) = summary
+    line = f"{label}: {_amount(kind, count, size)}"
+    if kept:
+        line += f", plus {_amount(kind, kept, kept_size)} in your Collection"
+    return line + "."
+
+
 def _root(kind, mount):
     return _archive_path(VIDEO_ARCHIVE if kind == "video" else ARCHIVE, mount)
 
@@ -204,6 +242,11 @@ def _space_note(free, mount, nas_hint=False):
         lines.append(f"⚠️ Only {free / GIB:.1f} GB is free on {_location(mount)}. {advice}")
     else:
         lines.append(f"{free / GIB:.1f} GB is free on {_location(mount)}.")
+    if not mount:
+        lines.append(
+            "Home Assistant backups include this storage's media folder when it's selected, "
+            "so saved media can make backups much larger."
+        )
     return "\n\n".join(lines)
 
 
@@ -401,12 +444,118 @@ class BirdfyArchiveOptionsFlow(_StorageSteps, OptionsFlowWithReload):
         super().__init__()
         self._storage_init()
         self._draft = None
+        self._deleting = None
+        self._delete_text = {}
 
     async def async_step_init(self, user_input=None):
         return self.async_show_menu(
             step_id="init",
-            menu_options=["photos", "videos", "history"],
+            menu_options=["photos", "videos", "history", "delete_media"],
             description_placeholders=_usage(self.hass),
+        )
+
+    async def async_step_delete_media(self, user_input=None):
+        """Choose which saved media to delete permanently; the Collection only if ticked."""
+        # The same settings the archive runs with, older entries' data included.
+        settings = {**DEFAULTS, **self.config_entry.data, **self.config_entry.options}
+        summary = await self.hass.async_add_executor_job(_saved_summary, settings)
+        errors = {}
+        if user_input is not None:
+            ticked = [kind for kind in ("photo", "video") if user_input.get(f"delete_{kind}s")]
+            collection = bool(user_input.get("delete_collection"))
+            if not ticked:
+                errors["base"] = "nothing_selected"
+            elif any(summary[kind] is None for kind in ticked):
+                errors["base"] = "delete_unreadable"
+            else:
+                # Only archives with something to delete, so nothing unseen is touched.
+                amounts = {}
+                for kind in ticked:
+                    (count, size), (kept, kept_size) = summary[kind]
+                    if collection:
+                        count, size = count + kept, size + kept_size
+                    if count:
+                        amounts[kind] = (count, size, kept)
+                if not amounts:
+                    errors["base"] = "nothing_to_delete"
+                else:
+                    kept = sum(item[2] for item in amounts.values())
+                    note = ""
+                    if kept:
+                        files = "1 file" if kept == 1 else f"{kept:,} files"
+                        note = (f" This includes {files} in your Collection." if collection
+                                else f" The {files} in your Collection {'is' if kept == 1 else 'are'} kept.")
+                    saving = [kind for kind in amounts if settings[f"save_{kind}s"]]
+                    if saving:
+                        note += (f" {' and '.join(saving).capitalize()} saving is still on, so new visits "
+                                 "will keep being saved.")
+                    self._deleting = (
+                        {kind: str(_root(kind, settings[f"{kind}_media_mount"])) for kind in amounts},
+                        collection,
+                    )
+                    self._delete_text = {
+                        "amount": " and ".join(_amount(kind, count, size) for kind, (count, size, _) in amounts.items()),
+                        "kept": note,
+                    }
+                    return await self.async_step_confirm_delete()
+        return self.async_show_form(
+            step_id="delete_media",
+            data_schema=vol.Schema({
+                vol.Required("delete_photos", default=False): selector.BooleanSelector(),
+                vol.Required("delete_videos", default=False): selector.BooleanSelector(),
+                vol.Required("delete_collection", default=False): selector.BooleanSelector(),
+            }),
+            errors=errors,
+            description_placeholders={
+                "photos": _summary_line("photo", summary["photo"]),
+                "videos": _summary_line("video", summary["video"]),
+            },
+        )
+
+    async def async_step_confirm_delete(self, user_input=None):
+        if self._deleting is None:
+            return self.async_abort(reason="nothing_to_confirm")
+        return self.async_show_menu(
+            step_id="confirm_delete",
+            menu_options=["delete_now", "delete_cancel"],
+            description_placeholders=self._delete_text,
+        )
+
+    async def async_step_delete_cancel(self, user_input=None):
+        self._deleting = None
+        return await self.async_step_delete_media()
+
+    async def async_step_delete_now(self, user_input=None):
+        if self._deleting is None:
+            return self.async_abort(reason="nothing_to_confirm")
+        roots, collection = self._deleting
+        self._deleting = None
+        entry = self.config_entry
+        archive = getattr(entry, "runtime_data", None) if entry.state == ConfigEntryState.LOADED else None
+        if archive is None:
+            return self.async_abort(reason="archive_not_loaded")
+        results = await archive.async_delete_media(roots, collection)
+        deleted = " and ".join(
+            _amount(kind, result["count"], result["bytes"])
+            for kind, result in results.items() if result["count"]
+        )
+        problems = []
+        for kind, result in results.items():
+            label = "videos" if kind == "video" else "photos"
+            if result["status"] == "partly":
+                problems.append(f"The {label} storage stopped answering partway, so some {label} are still there.")
+            elif result["status"] == "unreachable":
+                problems.append(f"The {label} storage couldn't be reached, so no {label} were deleted.")
+            elif result["status"] == "moved":
+                problems.append(f"The {label} storage location changed, so no {label} were deleted.")
+        if not deleted:
+            return self.async_abort(
+                reason="media_not_deleted",
+                description_placeholders={"problems": " ".join(problems) or "The files were already gone."},
+            )
+        return self.async_abort(
+            reason="media_partly_deleted" if problems else "media_deleted",
+            description_placeholders={"deleted": deleted, "problems": " ".join(problems)},
         )
 
     async def async_step_photos(self, user_input=None):
