@@ -4,23 +4,25 @@
     "step": {
       "user": {
         "title": "Photo archive",
-        "description": "Choose where photos will be kept and how long to save them. Your bird visit history is always retained.",
+        "description": "Choose whether to save photos, where to keep them and for how long. Your bird visit history is always retained.\n\n{space}\n\nTip: a NAS keeps the archive away from Home Assistant's own database, backups and updates. Add one in Settings › System › Storage with the usage Media.",
         "data": {
+          "save_photos": "Save visit photos",
           "save_motion": "Save motion events",
           "photo_media_mount": "Save photos to",
           "photo_retention_days": "Keep photos for",
           "photo_storage_limit_gib": "Maximum photo storage"
         },
         "data_description": {
+          "save_photos": "Save the photos of bird visits automatically. Turning this off stops new downloads; photos already saved stay, and the limits still apply to them.",
           "save_motion": "Also save photos and videos of motion events where no bird was identified. They appear in the gallery under Motion and never count toward visit statistics. Turning this on also imports past motion events within your history import range.",
           "photo_media_mount": "Use Home Assistant storage or a media drive connected in Settings › System › Storage.",
-          "photo_retention_days": "Choose Keep forever or a number of days. Enter a custom number if desired.",
-          "photo_storage_limit_gib": "Choose No storage limit or a size. Older photos are removed first when the limit is reached."
+          "photo_retention_days": "Photos from visits older than this are permanently deleted. Choose Keep forever, or enter a custom number of days.",
+          "photo_storage_limit_gib": "When photos use more than this, the oldest are permanently deleted until they fit. Choose No storage limit to turn this off."
         }
       },
       "videos": {
         "title": "Video archive",
-        "description": "Choose whether to save videos. You can change these choices anytime.",
+        "description": "Choose whether to save videos. Videos use far more space than photos. You can change these choices anytime.\n\n{space}",
         "data": {
           "save_videos": "Save visit videos",
           "video_media_mount": "Save videos to",
@@ -28,10 +30,10 @@
           "video_storage_limit_gib": "Maximum video storage"
         },
         "data_description": {
-          "save_videos": "Save available bird visit clips automatically.",
+          "save_videos": "Save available bird visit clips automatically. Turning this off stops new downloads; clips already saved stay, and the limits still apply to them.",
           "video_media_mount": "Choose where videos are saved. Add a NAS in Settings › System › Storage to see it here.",
-          "video_retention_days": "Older clips are removed after this many days. Choose Keep forever to keep them indefinitely.",
-          "video_storage_limit_gib": "Choose the amount of space videos can use. Older clips are removed first."
+          "video_retention_days": "Clips from visits older than this are permanently deleted. Choose Keep forever to keep them indefinitely.",
+          "video_storage_limit_gib": "When videos use more than this, the oldest are permanently deleted until they fit. Choose No storage limit to turn this off."
         }
       },
       "history": {
@@ -45,14 +47,24 @@
           "import_history": "Enable to import earlier visits automatically. Turn off to collect new visits only.",
           "history_days": "Applies only when history import is enabled. Birdfy may have fewer records or media than this range."
         }
+      },
+      "confirm_limits": {
+        "title": "Permanently delete saved media?",
+        "description": "With these limits, {count} saved {files} ({size}) will be permanently deleted, starting with the oldest. Deleted files can't be recovered.",
+        "menu_options": {
+          "apply_limits": "Delete them and save the new limits",
+          "cancel_limits": "Go back without saving"
+        }
       }
     },
     "error": {
-      "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options."
+      "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options.",
+      "storage_unreadable": "The saved media at this location can't be read right now, so it isn't possible to check what the new limits would delete. Try again later, or choose another location."
     },
     "abort": {
       "already_configured": "Birdfy Local Archive is already configured.",
-      "invalid_mount": "The existing storage mount name is invalid."
+      "invalid_mount": "The existing storage mount name is invalid.",
+      "nothing_to_confirm": "There's nothing left to confirm. Open the settings again."
     }
   },
   "options": {
@@ -68,23 +80,25 @@
       },
       "photos": {
         "title": "Photo archive",
-        "description": "{photos} photos saved · {photo_size} currently used.\n\nChanging the storage location requires copying existing photos to the new location.",
+        "description": "{photos} photos saved · {photo_size} currently used.\n\n{space}\n\nChanging the storage location requires copying existing photos to the new location.",
         "data": {
+          "save_photos": "Save visit photos",
           "save_motion": "Save motion events",
           "photo_media_mount": "Save photos to",
           "photo_retention_days": "Keep photos for",
           "photo_storage_limit_gib": "Maximum photo storage"
         },
         "data_description": {
+          "save_photos": "Save the photos of bird visits automatically. Turning this off stops new downloads; photos already saved stay, and the limits still apply to them.",
           "save_motion": "Also save photos and videos of motion events where no bird was identified. They appear in the gallery under Motion and never count toward visit statistics. Turning this on also imports past motion events within your history import range.",
           "photo_media_mount": "Use Home Assistant storage or a media drive connected in Settings › System › Storage.",
-          "photo_retention_days": "Choose Keep forever or a number of days. Enter a custom number if desired.",
-          "photo_storage_limit_gib": "Choose No storage limit or a size. Older photos are removed first when the limit is reached."
+          "photo_retention_days": "Photos from visits older than this are permanently deleted. Choose Keep forever, or enter a custom number of days.",
+          "photo_storage_limit_gib": "When photos use more than this, the oldest are permanently deleted until they fit. Choose No storage limit to turn this off."
         }
       },
       "videos": {
         "title": "Video archive",
-        "description": "{videos} videos saved · {video_size} currently used.\n\nChanging the storage location requires copying existing clips to the new location.",
+        "description": "{videos} videos saved · {video_size} currently used.\n\n{space}\n\nChanging the storage location requires copying existing clips to the new location.",
         "data": {
           "save_videos": "Save visit videos",
           "video_media_mount": "Save videos to",
@@ -92,10 +106,10 @@
           "video_storage_limit_gib": "Maximum video storage"
         },
         "data_description": {
-          "save_videos": "Save available bird visit clips automatically.",
+          "save_videos": "Save available bird visit clips automatically. Turning this off stops new downloads; clips already saved stay, and the limits still apply to them.",
           "video_media_mount": "Choose where videos are saved. Add a NAS in Settings › System › Storage to see it here.",
-          "video_retention_days": "Older clips are removed after this many days. Choose Keep forever to keep them indefinitely.",
-          "video_storage_limit_gib": "Choose the amount of space videos can use. Older clips are removed first."
+          "video_retention_days": "Clips from visits older than this are permanently deleted. Choose Keep forever to keep them indefinitely.",
+          "video_storage_limit_gib": "When videos use more than this, the oldest are permanently deleted until they fit. Choose No storage limit to turn this off."
         }
       },
       "history": {
@@ -109,10 +123,36 @@
           "import_history": "Enable to import earlier visits automatically. Turn off to collect new visits only.",
           "history_days": "Applies only when history import is enabled. Birdfy may have fewer records or media than this range."
         }
+      },
+      "confirm_limits": {
+        "title": "Permanently delete saved media?",
+        "description": "With these limits, {count} saved {files} ({size}) will be permanently deleted, starting with the oldest. Deleted files can't be recovered.",
+        "menu_options": {
+          "apply_limits": "Delete them and save the new limits",
+          "cancel_limits": "Go back without saving"
+        }
       }
     },
     "error": {
-      "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options."
+      "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options.",
+      "storage_unreadable": "The saved media at this location can't be read right now, so it isn't possible to check what the new limits would delete. Try again later, or choose another location."
+    },
+    "abort": {
+      "nothing_to_confirm": "There's nothing left to confirm. Open the settings again."
+    }
+  },
+  "issues": {
+    "storage_low": {
+      "title": "Low free space for Birdfy {archive}",
+      "description": "Only {free} is free on {location}. Below 2 GB, Birdfy Local Archive stops saving {archive} until more space is available. Free up space, lower the limits in the Birdfy Local Archive settings, or choose other storage for the {archive}."
+    },
+    "storage_paused": {
+      "title": "Birdfy {archive} archiving paused: low free space",
+      "description": "Only {free} is free on {location}, so Birdfy Local Archive has stopped saving {archive}. It resumes by itself once more than 2 GB is free. Free up space, lower the limits in the Birdfy Local Archive settings, or choose other storage for the {archive}."
+    },
+    "share_unavailable": {
+      "title": "Birdfy {archive} storage unavailable",
+      "description": "{location} has been unavailable for more than a day, so no {archive} are being saved. Check the share in Settings › System › Storage. Saving resumes by itself once it's back. Birdfy removes older media from its cloud over time, so media from the time it was unavailable may not be saved."
     }
   }
 }

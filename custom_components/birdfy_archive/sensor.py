@@ -5,12 +5,12 @@ import asyncio
 from collections import Counter
 from contextlib import suppress
 from datetime import timedelta
+from email.utils import parsedate_to_datetime
 import hashlib
 import logging
-import os
 from pathlib import Path
 import re
-import shutil
+import time
 from urllib.parse import urlsplit
 from urllib.parse import quote
 
@@ -19,13 +19,19 @@ import voluptuous as vol
 from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DEFAULTS, DOMAIN
+from .const import DEFAULTS, DOMAIN, GIB, LOW_FREE_SPACE, STOP_FREE_SPACE
+from .storage import (
+    ARCHIVE, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
+    _archive_files, _archive_path, _prune_media, _require_storage,
+    _storage_available, _storage_free,
+)
 from .history import (
     PAGE_SIZE, async_cloud_counts, async_cloud_species, async_event_page,
     is_bird, media_reference, restore_event,
@@ -33,8 +39,6 @@ from .history import (
 
 _LOGGER = logging.getLogger(__name__)
 SOURCE_DOMAIN = "birdfy_connect"
-ARCHIVE = Path("/media/birdfy_archive")
-VIDEO_ARCHIVE = Path("/media/birdfy_archive_videos")
 VIDEO_ENABLED = "input_boolean.birdfy_archive_save_videos"
 VIDEO_DAYS = "input_number.birdfy_archive_video_retention_days"
 VIDEO_LIMIT = "input_number.birdfy_archive_video_storage_gib"
@@ -44,51 +48,29 @@ VIDEOS_PER_SCAN = 3
 HISTORY_PAGES_PER_SCAN = 8
 HISTORY_PHOTOS_PER_SCAN = 30
 HISTORY_VIDEOS_PER_SCAN = 6
-MIN_FREE_SPACE = 1024 * 1024 * 1024
+# Nothing is deleted for age while the clock disagrees with Birdfy's servers by more than this.
+CLOCK_TOLERANCE = timedelta(days=1)
+# A clock that moves this much further than the time that really passed has jumped.
+CLOCK_JUMP = timedelta(hours=1)
+# The clock is confirmed against Birdfy's servers this often, and a confirmation this old
+# no longer counts: without a recent one, nothing is deleted by age.
+SERVER_TIME_CHECK = timedelta(hours=12)
+SERVER_TIME_MAX_AGE = timedelta(days=1)
+SERVER_TIME_RETRY = timedelta(minutes=10)
+# A chosen network share that stays unavailable this long raises a Repairs warning.
+SHARE_WARNING_AFTER = timedelta(days=1)
 MAX_PHOTO_SIZE = 30 * 1024 * 1024
 # Consecutive attempts, each with freshly requested links, that Birdfy must
 # refuse before a visit's media is treated as permanently unavailable.
 MEDIA_GONE_ATTEMPTS = 5
 CATCH_UP_INTERVAL = timedelta(hours=6)
 CATCH_UP_MAX_PAGES = 20
-PHOTO_EXTENSIONS = {".jpg", ".png", ".webp"}
-VIDEO_EXTENSIONS = {".mp4"}
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
     vol.Optional("photo_media_mount", default=""): vol.Match(r"^(?:[A-Za-z0-9_]+)?$"),
     vol.Optional("video_media_mount", default=""): vol.Match(r"^(?:[A-Za-z0-9_]+)?$"),
     vol.Optional("photo_retention_days", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=3650)),
     vol.Optional("photo_storage_limit_gib", default=0): vol.All(vol.Coerce(float), vol.Range(min=0, max=10000)),
 })
-
-
-def _archive_path(default, mount):
-    return default.parent / mount / default.name if mount else default
-
-
-def _storage_available(root):
-    """Require an actual mount for external targets; never create its mount point."""
-    parent = root.parent
-    if not parent.is_dir() or root.is_symlink() or parent.is_symlink():
-        return False
-    if parent != ARCHIVE.parent:
-        try:
-            with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
-                mounted = any(line.split()[4] == str(parent) for line in mountinfo)
-        except OSError:
-            mounted = parent.is_mount()
-        if not mounted:
-            return False
-    return os.access(parent, os.W_OK)
-
-
-def _require_storage(root):
-    if not _storage_available(root):
-        raise OSError("Archive storage is unavailable")
-
-
-def _storage_free(root):
-    _require_storage(root)
-    return shutil.disk_usage(root.parent).free
 
 
 def _media_id(root):
@@ -121,7 +103,7 @@ def _species(names):
 
 def _save_photo(root, folder, filename, data):
     _require_storage(root)
-    if _storage_free(root) < MIN_FREE_SPACE + len(data):
+    if _storage_free(root) < STOP_FREE_SPACE + len(data):
         raise OSError("Insufficient free archive space")
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / filename
@@ -131,21 +113,6 @@ def _save_photo(root, folder, filename, data):
         _require_storage(root)
         temporary.replace(target)
     return str(target.relative_to(root))
-
-
-def _archive_files(root, extensions):
-    """Enumerate only the companion's dated and hashed media files."""
-    _require_storage(root)
-    return sorted(
-        (path for path in root.glob("*/*/*")
-         if path.suffix in extensions
-         and re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.parent.parent.name)
-         and re.fullmatch(r"\d{6}_[A-Za-z0-9_-]+_[a-f0-9]{12}", path.parent.name)
-         and re.fullmatch(r"[a-f0-9]{16}", path.stem)
-         and path.is_file() and not path.is_symlink()
-         and not path.parent.is_symlink() and not path.parent.parent.is_symlink()),
-        key=lambda path: str(path.relative_to(root)),
-    )
 
 
 def _camera_id(serial):
@@ -226,26 +193,20 @@ def _media_index(root, extensions, photo_root, records, month, date, species, of
     }
 
 
-def _prune_media(root, extensions, cutoff, limit):
-    """Remove expired media, then oldest files until the configured budget fits."""
-    files = _archive_files(root, extensions)
-    total = 0
-    retained = []
-    for path in files:
-        if cutoff and path.parent.parent.name < cutoff:
-            _require_storage(root)
-            path.unlink()
-        else:
-            size = path.stat().st_size
-            total += size
-            retained.append((path, size))
-    for path, size in retained:
-        if not limit or total <= limit:
-            break
-        _require_storage(root)
-        path.unlink()
-        total -= size
-    return total, len(_archive_files(root, extensions))
+def _visit_moment(record, timestamp):
+    """When a visit happened, as "YYYY-MM-DD/HHMMSS" in local time, like its folder."""
+    return f"{record['day']}/{dt_util.as_local(dt_util.utc_from_timestamp(timestamp)):%H%M%S}"
+
+
+def _room_for(moment, limit, used, count, oldest):
+    """False once the space limit is about full and this visit is older than everything kept.
+
+    Such a visit would be deleted again straight away. It is not marked as done, so
+    raising the limit makes it wanted again.
+    """
+    if not limit or not count or not oldest or used + used / count <= limit:
+        return True
+    return moment > oldest
 
 
 def _prepare_video_file(root, folder, filename):
@@ -350,6 +311,7 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
         if hass.config_entries.async_entries(DOMAIN):
             return
         settings = {**DEFAULTS, **{key: config[key] for key in DEFAULTS if key in config}}
+        settings["save_photos"] = True  # YAML installs always saved photos
         settings["save_videos"] = hass.states.is_state(VIDEO_ENABLED, "on")
         settings["video_retention_days"] = _number(hass, VIDEO_DAYS, 30, 1, 365)
         settings["video_storage_limit_gib"] = _number(hass, VIDEO_LIMIT, 5, 1, 100)
@@ -389,6 +351,7 @@ class BirdfyArchiveSensor(SensorEntity):
         self._video_root = _archive_path(VIDEO_ARCHIVE, config["video_media_mount"])
         self._photo_days = config["photo_retention_days"]
         self._photo_limit = int(config["photo_storage_limit_gib"] * 1024**3)
+        self._save_photos = bool(config["save_photos"])
         self._save_videos = config["save_videos"]
         self._save_motion = bool(config.get("save_motion", False))
         self._video_days = int(config["video_retention_days"])
@@ -401,6 +364,16 @@ class BirdfyArchiveSensor(SensorEntity):
         self._photo_bytes = 0
         self._photo_count = 0
         self._last_catch_up = {}
+        self._photo_free = None
+        self._video_free = None
+        self._photo_oldest = None
+        self._video_oldest = None
+        # Local time minus the time Birdfy's servers reported, and when that was.
+        self._server_skew = None
+        self._server_checked = None
+        self._server_time_failed = None
+        self._clock_reference = None
+        self._clock_jumped = False
 
     async def async_added_to_hass(self):
         stored = await self._store.async_load()
@@ -491,7 +464,7 @@ class BirdfyArchiveSensor(SensorEntity):
                 not event.get("complete", False) and not event.get("photo_unavailable")
                 and (not self._photo_days or event["day"] >= (today - timedelta(days=self._photo_days - 1)).isoformat())
                 for event in everything.values()
-            ),
+            ) if self._save_photos else 0,
             "unavailable_photo_visits": sum(bool(event.get("photo_unavailable")) for event in everything.values()),
             "history_import_status": (
                 "disabled" if not self._import_enabled else
@@ -517,6 +490,7 @@ class BirdfyArchiveSensor(SensorEntity):
             "storage_low": self._storage_low,
             "archive_location": str(self._photo_root),
             "photo_media_source": _media_id(self._photo_root),
+            "photo_enabled": self._save_photos,
             "photo_storage_available": self._photo_available,
             "photos_on_disk": self._photo_count,
             "photo_bytes": self._photo_bytes,
@@ -762,6 +736,7 @@ class BirdfyArchiveSensor(SensorEntity):
         recent_objects = {}
         was_connected = self._source_connected
         self._source_connected = False
+        time_source = None
         for entry in self._hass.config_entries.async_entries(SOURCE_DOMAIN):
             if entry.state != ConfigEntryState.LOADED:
                 continue
@@ -769,6 +744,7 @@ class BirdfyArchiveSensor(SensorEntity):
             if coordinator is None or not getattr(coordinator, "last_update_success", False):
                 continue
             self._source_connected = True
+            time_source = time_source or coordinator
             for serial, device_state in coordinator.states.items():
                 coordinators[serial] = coordinator
                 name = getattr(getattr(device_state, "device", None), "name", None)
@@ -785,87 +761,270 @@ class BirdfyArchiveSensor(SensorEntity):
                 await self._import_history(serial, coordinator)
                 if self._catch_up_due(serial, was_connected):
                     changed = await self._catch_up(serial, coordinator) or changed
-        for key, record in events.items():
+        for key, record in events.items() if self._save_photos or video_enabled else ():
             serial = key.split(":", 1)[0]
             coordinator = coordinators.get(serial)
             if not coordinator or "media" not in record:
                 continue
             event = recent_objects.get(key) or restore_event(record["media"])
-            if (not photo_cutoff or record["day"] >= photo_cutoff) and not record.get("complete", False) and not record.get("photo_unavailable"):
+            if self._save_photos and (not photo_cutoff or record["day"] >= photo_cutoff) and not record.get("complete", False) and not record.get("photo_unavailable"):
                 candidates.append((event.timestamp, serial, event, coordinator, key))
             if video_enabled and (not cutoff or record["day"] >= cutoff) and not record.get("video_complete") and not record.get("video_unavailable"):
                 video_candidates.append((event.timestamp, serial, event, coordinator, key))
         if changed:
             await self._store.async_save(self._data)
 
+        self._check_clock_jump()
+        if time_source is not None and self._server_time_due():
+            await self._check_server_time(time_source)
+        video_low = True
         try:
             self._photo_available = await self._hass.async_add_executor_job(_storage_available, self._photo_root)
             self._video_available = await self._hass.async_add_executor_job(_storage_available, self._video_root)
-            self._storage_low = False
+            photo_low = True
             if self._photo_available:
                 try:
-                    self._photo_bytes, self._photo_count = await self._hass.async_add_executor_job(
-                        _prune_media, self._photo_root, PHOTO_EXTENSIONS, photo_cutoff, self._photo_limit
-                    )
-                    self._storage_low = (await self._hass.async_add_executor_job(
-                        _storage_free, self._photo_root
-                    )) < MIN_FREE_SPACE
+                    await self._prune_photos(photo_cutoff)
+                    photo_low = self._photo_free < STOP_FREE_SPACE
                 except OSError:
                     self._photo_available = False
-            if self._photo_available and not self._storage_low:
-                # Oldest first so photos nearing expiration are fetched first.
+            if self._save_photos and self._photo_available and not photo_low:
                 batch = HISTORY_PHOTOS_PER_SCAN if len(candidates) > PHOTOS_PER_SCAN else PHOTOS_PER_SCAN
+                # Newest first: once the space limit is full, older visits would only be
+                # deleted again, so they wait until the limit is raised.
                 for _, serial, event, coordinator, key in sorted(
-                    candidates, key=lambda item: (events[item[4]].get("photo_attempt", 0), item[0])
-                )[:batch]:
+                    candidates, key=lambda item: (events[item[4]].get("photo_attempt", 0), -item[0])
+                ):
+                    if batch <= 0:
+                        break
                     record = events[key]
+                    if not _room_for(
+                        _visit_moment(record, event.timestamp), self._photo_limit,
+                        self._photo_bytes, self._photo_count, self._photo_oldest,
+                    ):
+                        continue
+                    batch -= 1
                     record["photo_attempt"] = dt_util.utcnow().timestamp()
                     try:
-                        await self._archive_visit(serial, event, coordinator, record)
-                    except (OSError, TimeoutError, ValueError) as err:
+                        saved = await self._archive_visit(serial, event, coordinator, record)
+                    except OSError as err:
+                        # Storage unavailable or nearly full: stop until the next scan.
                         _LOGGER.warning("Could not archive a Birdfy visit: %s", type(err).__name__)
+                        await self._store.async_save(self._data)
+                        break
+                    except (TimeoutError, ValueError) as err:
+                        _LOGGER.warning("Could not archive a Birdfy visit: %s", type(err).__name__)
+                        saved = False
                     except Exception as err:
                         _LOGGER.warning("Birdfy photo request failed: %s", type(err).__name__)
+                        saved = False
                     await self._store.async_save(self._data)
+                    if saved and self._photo_limit:
+                        # Keep the space figures current, so the next visit is judged right.
+                        try:
+                            await self._prune_photos(photo_cutoff)
+                        except OSError:
+                            self._photo_available = False
+                            break
+                    if self._photo_free is not None and self._photo_free < STOP_FREE_SPACE:
+                        break
                     await asyncio.sleep(0.2)
                 try:
-                    self._photo_bytes, self._photo_count = await self._hass.async_add_executor_job(
-                        _prune_media, self._photo_root, PHOTO_EXTENSIONS, photo_cutoff, self._photo_limit
-                    )
+                    await self._prune_photos(photo_cutoff)
                 except OSError:
                     self._photo_available = False
             if self._video_available:
                 try:
-                    self._video_bytes, self._video_count = await self._hass.async_add_executor_job(
-                        _prune_media, self._video_root, VIDEO_EXTENSIONS, cutoff, video_limit
-                    )
-                    video_low = (await self._hass.async_add_executor_job(
-                        _storage_free, self._video_root
-                    )) < MIN_FREE_SPACE
-                    self._storage_low = self._storage_low or video_low
+                    await self._prune_videos(cutoff, video_limit)
+                    video_low = self._video_free < STOP_FREE_SPACE
                 except OSError:
                     self._video_available = False
-            if self._video_available and not video_low:
+            if video_enabled and self._video_available and not video_low:
+                batch = HISTORY_VIDEOS_PER_SCAN if len(video_candidates) > VIDEOS_PER_SCAN else VIDEOS_PER_SCAN
                 for _, serial, event, coordinator, key in sorted(
                     video_candidates,
                     key=lambda item: (events[item[4]].get("video_attempt", 0), -item[0]),
-                )[:HISTORY_VIDEOS_PER_SCAN if len(video_candidates) > VIDEOS_PER_SCAN else VIDEOS_PER_SCAN]:
-                    if not self._save_videos:
+                ):
+                    if batch <= 0 or not self._save_videos:
                         break
                     record = events[key]
+                    if not _room_for(
+                        _visit_moment(record, event.timestamp), video_limit,
+                        self._video_bytes, self._video_count, self._video_oldest,
+                    ):
+                        continue
+                    batch -= 1
                     record["video_attempt"] = dt_util.utcnow().timestamp()
                     try:
                         await self._archive_video(serial, event, coordinator, record, cutoff, video_limit)
                     except asyncio.CancelledError:
                         raise
+                    except OSError as err:
+                        _LOGGER.warning("Birdfy video archive failed: %s", type(err).__name__)
+                        await self._store.async_save(self._data)
+                        break
                     except Exception as err:
                         _LOGGER.warning("Birdfy video archive failed: %s", type(err).__name__)
                     await self._store.async_save(self._data)
+                    if self._video_free is not None and self._video_free < STOP_FREE_SPACE:
+                        break
+                try:
+                    await self._prune_videos(cutoff, video_limit)
+                except OSError:
+                    self._video_available = False
         except Exception as err:
             _LOGGER.warning("Birdfy archive scan failed: %s", type(err).__name__)
         finally:
+            self._storage_low = (
+                (self._save_photos and self._photo_available and self._photo_free is not None
+                 and self._photo_free < STOP_FREE_SPACE)
+                or (video_enabled and self._video_available and self._video_free is not None
+                    and self._video_free < STOP_FREE_SPACE)
+            )
+            if self._update_storage_issues(video_enabled):
+                await self._store.async_save(self._data)
             self._update_summary()
             self.async_write_ha_state()
+
+    async def _prune_photos(self, cutoff):
+        """Apply the photo limits and refresh the space figures."""
+        self._photo_bytes, self._photo_count, self._photo_oldest = await self._hass.async_add_executor_job(
+            _prune_media, self._photo_root, PHOTO_EXTENSIONS, self._age_cutoff(cutoff), self._photo_limit
+        )
+        self._photo_free = await self._hass.async_add_executor_job(_storage_free, self._photo_root)
+
+    async def _prune_videos(self, cutoff, limit):
+        """Apply the video limits and refresh the space figures."""
+        self._video_bytes, self._video_count, self._video_oldest = await self._hass.async_add_executor_job(
+            _prune_media, self._video_root, VIDEO_EXTENSIONS, self._age_cutoff(cutoff), limit
+        )
+        self._video_free = await self._hass.async_add_executor_job(_storage_free, self._video_root)
+
+    def _age_cutoff(self, cutoff):
+        """The cutoff for deleting by age, or None while the clock may be wrong.
+
+        Checked again before every pruning, so a download that shows the clock is wrong
+        stops deletion by age straight away.
+        """
+        if cutoff and not self._clock_ok():
+            _LOGGER.debug("Birdfy archive: not deleting by age until the clock is confirmed")
+            return None
+        return cutoff
+
+    def _clock_ok(self):
+        """True only when the clock was recently confirmed against Birdfy's servers.
+
+        That also needs ha-birdfy connected: a clock far off breaks its secure connection.
+        """
+        if not self._source_connected or self._clock_jumped or self._server_skew is None:
+            return False
+        if not timedelta(0) <= dt_util.utcnow() - self._server_checked <= SERVER_TIME_MAX_AGE:
+            return False
+        return abs(self._server_skew) <= CLOCK_TOLERANCE
+
+    def _check_clock_jump(self):
+        """Notice when the clock moves differently from the time that really passed."""
+        now = dt_util.utcnow()
+        monotonic = time.monotonic()
+        if self._clock_reference is not None:
+            wall, steady = self._clock_reference
+            if abs((now - wall) - timedelta(seconds=monotonic - steady)) > CLOCK_JUMP:
+                # A clock change, or a suspended host: confirm the time again first.
+                self._clock_jumped = True
+                self._server_skew = None
+                self._server_time_failed = None
+        self._clock_reference = (now, monotonic)
+
+    def _server_time_due(self):
+        now = dt_util.utcnow()
+        if self._server_time_failed and timedelta(0) <= now - self._server_time_failed < SERVER_TIME_RETRY:
+            return False
+        return self._server_skew is None or not timedelta(0) <= now - self._server_checked <= SERVER_TIME_CHECK
+
+    async def _check_server_time(self, coordinator):
+        """Ask Birdfy's server for its time: one small request, nothing sent but the request."""
+        api = getattr(coordinator, "api", None)
+        base = getattr(api, "api_base", None)
+        # ha-birdfy may be using its fallback address while the main one is unreachable.
+        with suppress(Exception):
+            if isinstance(base, str) and callable(getattr(api, "_url", None)):
+                base = api._url(base)
+        if not isinstance(base, str) or not base.startswith("https://"):
+            return
+        self._server_time_failed = None
+        checked = self._server_checked
+        try:
+            async with async_get_clientsession(self._hass).head(
+                base, timeout=15, allow_redirects=False
+            ) as response:
+                self._note_server_time(response)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            _LOGGER.debug("Birdfy server time check failed: %s", type(err).__name__)
+        if self._server_checked == checked:
+            # No time came back: try again in a while rather than on every scan.
+            self._server_time_failed = dt_util.utcnow()
+
+    def _note_server_time(self, response):
+        """Remember how far the local clock is from the time Birdfy's servers report."""
+        with suppress(KeyError, TypeError, ValueError, IndexError):
+            server = parsedate_to_datetime(response.headers["Date"])
+            if server.tzinfo is not None:
+                self._server_skew = dt_util.utcnow() - server
+                self._server_checked = dt_util.utcnow()
+                self._clock_jumped = False
+
+    @callback
+    def _update_storage_issues(self, video_enabled):
+        """Repairs warnings for low free space and for a share that stays unavailable.
+
+        Returns True when the stored record of an unavailable share changed.
+        """
+        unavailable = self._data.setdefault("storage_unavailable_since", {})
+        before = dict(unavailable)
+        now = dt_util.utcnow()
+        for kind, enabled, available, free, root in (
+            ("photo", self._save_photos, self._photo_available, self._photo_free, self._photo_root),
+            ("video", video_enabled, self._video_available, self._video_free, self._video_root),
+        ):
+            mount = root.parent != ARCHIVE.parent
+            label = "photos" if kind == "photo" else "videos"
+            location = root.parent.name if mount else "Home Assistant storage"
+            space_issue = f"low_space_{kind}"
+            if enabled and available and free is not None and free < LOW_FREE_SPACE:
+                ir.async_create_issue(
+                    self._hass, DOMAIN, space_issue,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key="storage_paused" if free < STOP_FREE_SPACE else "storage_low",
+                    translation_placeholders={
+                        "archive": label, "location": location, "free": f"{free / GIB:.1f} GB",
+                    },
+                )
+            elif not enabled or available:
+                ir.async_delete_issue(self._hass, DOMAIN, space_issue)
+            share_issue = f"share_unavailable_{kind}"
+            if enabled and mount and not available:
+                record = unavailable.get(kind)
+                if not isinstance(record, dict) or record.get("location") != location:
+                    record = unavailable[kind] = {"location": location, "since": now.isoformat()}
+                started = dt_util.parse_datetime(str(record.get("since"))) or now
+                if now - started >= SHARE_WARNING_AFTER:
+                    ir.async_create_issue(
+                        self._hass, DOMAIN, share_issue,
+                        is_fixable=False,
+                        severity=ir.IssueSeverity.WARNING,
+                        translation_key="share_unavailable",
+                        translation_placeholders={"archive": label, "location": location},
+                    )
+                else:
+                    # Not yet a day for this share; an older share's warning no longer applies.
+                    ir.async_delete_issue(self._hass, DOMAIN, share_issue)
+            else:
+                unavailable.pop(kind, None)
+                ir.async_delete_issue(self._hass, DOMAIN, share_issue)
+        return unavailable != before
 
     async def _archive_visit(self, serial, event, coordinator, record):
         urls = await coordinator.api.async_get_event_picture_urls(serial, event)
@@ -893,6 +1052,7 @@ class BirdfyArchiveSensor(SensorEntity):
                 continue
             try:
                 async with session.get(url, timeout=30) as response:
+                    self._note_server_time(response)
                     response.raise_for_status()
                     chunks = bytearray()
                     async for chunk in response.content.iter_chunked(65536):
@@ -971,11 +1131,17 @@ class BirdfyArchiveSensor(SensorEntity):
             size = 0
             try:
                 async with session.get(url, timeout=180) as response:
+                    self._note_server_time(response)
                     response.raise_for_status()
                     if limit and response.content_length and response.content_length > limit:
                         # A clip larger than the whole budget can never be kept.
                         too_large += 1
                         continue
+                    if response.content_length:
+                        free = await self._hass.async_add_executor_job(_storage_free, self._video_root)
+                        if free < STOP_FREE_SPACE + response.content_length:
+                            # Not enough room for the whole clip: try again once there is.
+                            break
                     async for chunk in response.content.iter_chunked(1024 * 1024):
                         size += len(chunk)
                         if limit and size > limit:
@@ -984,7 +1150,7 @@ class BirdfyArchiveSensor(SensorEntity):
                         free = await self._hass.async_add_executor_job(
                             _storage_free, self._video_root
                         )
-                        if free < MIN_FREE_SPACE + len(chunk):
+                        if free < STOP_FREE_SPACE + len(chunk):
                             break
                         await self._hass.async_add_executor_job(_write_chunk, self._video_root, temporary, chunk)
                     else:
@@ -993,9 +1159,7 @@ class BirdfyArchiveSensor(SensorEntity):
                             await self._hass.async_add_executor_job(temporary.replace, target)
                             archived[key] = str(target.relative_to(self._video_root))
                             saved = True
-                            await self._hass.async_add_executor_job(
-                                _prune_media, self._video_root, VIDEO_EXTENSIONS, cutoff, limit
-                            )
+                            await self._prune_videos(cutoff, limit)
             except ClientResponseError as err:
                 if not _media_gone(err):
                     raise
@@ -1017,9 +1181,7 @@ class BirdfyArchiveSensor(SensorEntity):
             # Progress, or a temporary problem such as low space: keep trying.
             record["video_complete"] = False
             record.pop("video_failed_attempts", None)
-        self._video_bytes, self._video_count = await self._hass.async_add_executor_job(
-            _prune_media, self._video_root, VIDEO_EXTENSIONS, cutoff, limit
-        )
+        await self._prune_videos(cutoff, limit)
 
 
 
