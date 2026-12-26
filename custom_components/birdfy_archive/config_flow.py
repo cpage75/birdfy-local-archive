@@ -1,6 +1,7 @@
 """Friendly setup and options for Birdfy Local Archive."""
 
 from datetime import timedelta
+from pathlib import Path
 import re
 import shutil
 
@@ -10,29 +11,62 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.util import dt as dt_util
 
-from .const import DEFAULTS, DOMAIN, GIB, SETUP_WARNING_FREE_SPACE
+from .const import DEFAULTS, DOMAIN, GIB, SETUP_WARNING_FREE_SPACE, STOP_FREE_SPACE
 from .storage import (
     ARCHIVE, PHOTO_EXTENSIONS, VIDEO_ARCHIVE, VIDEO_EXTENSIONS,
     _archive_path, _collection_usage, _delete_preview, _prune_preview, _storage_available,
+    _combined_preview, _move_size,
 )
+from homeassistant.components import persistent_notification
 
 DAY_PRESETS = (0, 7, 14, 30, 60, 90, 180, 365)
 SIZE_PRESETS = (0, 1, 2, 5, 10, 20, 50, 100)
 LOCAL_STORAGE = "/media"
 
 
-def _mounted_media():
-    """Return named mounts under /media, without probing disconnected shares."""
+MOUNT_NAME = r"[A-Za-z0-9_]+"
+USAGE_LABELS = {"share": "Share", "backup": "Backup"}
+
+
+def _mounted_storage():
+    """Network storage mounted under /media or /share, without probing disconnected shares."""
+    found = {}
     try:
         with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
-            names = {
-                line.split()[4].removeprefix("/media/")
-                for line in mounts
-                if line.split()[4].startswith("/media/")
-            }
+            for line in mounts:
+                point = line.split()[4]
+                for folder, usage in (("/media/", "media"), ("/share/", "share")):
+                    name = point.removeprefix(folder)
+                    if point.startswith(folder) and re.fullmatch(MOUNT_NAME, name):
+                        if found.get(name) != "media":  # usable media storage wins
+                            found[name] = usage
     except OSError:
-        return []
-    return sorted(name for name in names if re.fullmatch(r"[A-Za-z0-9_]+", name))
+        return {}
+    return found
+
+
+async def _network_storage(hass):
+    """Every network storage set up in Home Assistant, by name, with its usage.
+
+    The usage is "media", "share" or "backup". Only media storage can hold the archive:
+    the gallery and the media browser read files under /media only.
+    """
+    mounted = await hass.async_add_executor_job(_mounted_storage)
+    try:
+        from homeassistant.components.hassio import get_supervisor_client
+        from homeassistant.helpers.hassio import is_hassio
+
+        if is_hassio(hass):
+            info = await get_supervisor_client(hass).mounts.info()
+            supervisor = {
+                mount.name: str(getattr(mount.usage, "value", mount.usage))
+                for mount in info.mounts if re.fullmatch(MOUNT_NAME, str(mount.name))
+            }
+            # Storage mounted under /media some other way (a USB drive, say) is kept too.
+            return {**{name: usage for name, usage in mounted.items() if usage == "media"}, **supervisor}
+    except Exception:  # noqa: BLE001 - no Supervisor, or it didn't answer: the mounts will do
+        pass
+    return mounted
 
 
 def _dropdown(values, label, current):
@@ -44,7 +78,9 @@ def _dropdown(values, label, current):
 
 def _mount_selector(mounts, current):
     options = [{"value": LOCAL_STORAGE, "label": "Home Assistant (local storage)"}]
-    options.extend({"value": name, "label": name} for name in mounts)
+    for name, usage in sorted(mounts.items(), key=lambda item: (item[1] != "media", item[0].lower())):
+        label = name if usage == "media" else f"{name} (set up as {USAGE_LABELS.get(usage, usage)}: needs Media)"
+        options.append({"value": name, "label": label})
     if current and current not in mounts:
         options.append({"value": current, "label": f"{current} (currently disconnected)"})
     return selector.SelectSelector(
@@ -185,14 +221,22 @@ def _cutoff(days):
     return (dt_util.now().date() - timedelta(days=days - 1)).isoformat() if days else None
 
 
-def _deletion_preview(kind, settings):
-    """Files and bytes the chosen limits would permanently delete, or None if it can't be read."""
+def _deletion_preview(kind, settings, moving_from=None):
+    """Files and bytes the chosen limits would permanently delete, or None if it can't be read.
+
+    With moving_from, the files being moved there from the old location count too.
+    """
     days = settings[f"{kind}_retention_days"]
     gib = settings[f"{kind}_storage_limit_gib"]
     if not days and not gib:
         return 0, 0  # no limits: nothing can be deleted, even where files can't be read
     root = _root(kind, settings[f"{kind}_media_mount"])
     try:
+        if moving_from is not None:
+            return _combined_preview(
+                [root, moving_from], VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS,
+                _cutoff(days), int(gib * GIB),
+            )
         return _prune_preview(
             root,
             VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS,
@@ -222,6 +266,50 @@ def _size(size):
 
 def _location(mount):
     return mount or "Home Assistant storage"
+
+
+def _belongs(key, kind):
+    """A setting of the photo or video archive."""
+    return (key.startswith(f"{kind}_") or key == f"save_{kind}s"
+            or (kind == "photo" and key == "save_motion"))
+
+
+def _mount_of(root):
+    """The storage name of an archive folder, "" for Home Assistant's own."""
+    return "" if root.parent == ARCHIVE.parent else root.parent.name
+
+
+def _move_texts(kind, source, mount):
+    """The question about moving saved files to a new location; None if there's nothing to move.
+
+    Includes room_ok: whether the new location has room for them all.
+    """
+    extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
+    try:
+        count, size = _move_size(source, extensions)
+        kept, _ = _collection_usage(source, extensions) if count else (0, 0)
+    except OSError:
+        return None  # the old location can't be read now: nothing can be moved from it
+    if not count:
+        return None
+    free = _free_space(_root(kind, mount))
+    room_ok = free is not None and free >= size + STOP_FREE_SPACE
+    new = _location(mount)
+    if free is None:
+        room = f"⚠️ The free space on {new} can't be read right now, so nothing can be moved to it."
+    elif room_ok:
+        room = f"{free / GIB:.1f} GB is free on {new}."
+    else:
+        room = (f"⚠️ {new} has only {free / GIB:.1f} GB free, too little for them. "
+                "Free some space there, or leave them where they are.")
+    return {
+        "room_ok": room_ok,
+        "amount": _amount(kind, count, size),
+        "collection": f", including {kept:,} in your Collection" if kept else "",
+        "old": _location(_mount_of(source)),
+        "new": new,
+        "room": room,
+    }
 
 
 def _space_note(free, mount, nas_hint=False):
@@ -295,6 +383,14 @@ class _StorageSteps:
                     settings[f"{kind}_media_mount"] = ""
             else:
                 mount = submitted[f"{kind}_media_mount"]
+                usage = (await _network_storage(self.hass)).get(mount, "media") if mount else "media"
+                if usage != "media":
+                    # Listed so it can be found, but it must be set up for Media to be used.
+                    errors["base"] = "storage_not_media"
+                    placeholders = {**(placeholders or {}), "storage": mount,
+                                    "usage": USAGE_LABELS.get(usage, usage)}
+                    settings = {**submitted, f"{kind}_media_mount": previous_mount}
+                    return None, await self._storage_view(kind, step, settings, errors, placeholders, False)
                 free = await self.hass.async_add_executor_job(_free_space, _root(kind, mount))
                 if (
                     mount and mount != previous_mount
@@ -309,27 +405,30 @@ class _StorageSteps:
                     settings = submitted
                 else:
                     return submitted, None
-        mounts = await self.hass.async_add_executor_job(_mounted_media)
+        return None, await self._storage_view(kind, step, settings, errors, placeholders, nas_hint)
+
+    async def _storage_view(self, kind, step, settings, errors, placeholders, nas_hint):
+        mounts = await _network_storage(self.hass)
         mount = settings[f"{kind}_media_mount"]
         free = await self.hass.async_add_executor_job(_free_space, _root(kind, mount))
         space = _space_note(free, mount, nas_hint)
         if note := await self.hass.async_add_executor_job(_collection_note, kind, mount):
             space += "\n\n" + note
-        return None, self.async_show_form(
+        return self.async_show_form(
             step_id=step,
             data_schema=_schema(settings, kind, mounts),
             errors=errors,
-            description_placeholders={**(placeholders or {}), "space": space},
+            description_placeholders={"storage": "", "usage": "", **(placeholders or {}), "space": space},
         )
 
-    async def _check_deletions(self, kind, settings, then, back, previous=None):
+    async def _check_deletions(self, kind, settings, then, back, previous=None, moving_from=None):
         """Ask first when the new limits would permanently delete saved files.
 
         Limits no tighter than the saved ones delete nothing new, so they need no check.
         """
         if not _stricter(kind, settings, previous):
             return await then(settings)
-        preview = await self.hass.async_add_executor_job(_deletion_preview, kind, settings)
+        preview = await self.hass.async_add_executor_job(_deletion_preview, kind, settings, moving_from)
         if preview is None:
             # The saved files can't be read, so what the limits would delete is unknown.
             self._form_error = "storage_unreadable"
@@ -446,13 +545,49 @@ class BirdfyArchiveOptionsFlow(_StorageSteps, OptionsFlowWithReload):
         self._draft = None
         self._deleting = None
         self._delete_text = {}
+        self._move_offer = None  # (kind, settings, back, old location) while asking
+        self._move = None  # (kind, old location) once a move is chosen
+        self._base = None
+        self._kind = None
+
+    def _moves(self):
+        """The moves of saved files under way, by kind."""
+        archive = self._archive()
+        if archive is None:
+            return {}
+        return {kind: move for kind in ("photo", "video") if (move := archive._active_move(kind))}
 
     async def async_step_init(self, user_input=None):
+        options = ["photos", "videos", "history", "delete_media"]
+        if self._moves():
+            options.append("stop_move")
         return self.async_show_menu(
-            step_id="init",
-            menu_options=["photos", "videos", "history", "delete_media"],
-            description_placeholders=_usage(self.hass),
+            step_id="init", menu_options=options, description_placeholders=_usage(self.hass),
         )
+
+    async def async_step_stop_move(self, user_input=None):
+        moves = self._moves()
+        if not moves:
+            return self.async_abort(reason="nothing_to_confirm")
+        lines = []
+        for kind, move in moves.items():
+            label = "Videos" if kind == "video" else "Photos"
+            lines.append(f"{label}: from {_location(_mount_of(Path(move['from'])))} to "
+                         f"{_location(_mount_of(Path(move['to'])))}, {move['moved']:,} moved so far.")
+        return self.async_show_menu(
+            step_id="stop_move", menu_options=["stop_move_now", "stop_move_back"],
+            description_placeholders={"moves": "\n".join(lines)},
+        )
+
+    async def async_step_stop_move_now(self, user_input=None):
+        archive = self._archive()
+        if archive is None:
+            return self.async_abort(reason="not_running")
+        stopped = [kind for kind in self._moves() if await archive.async_cancel_move(kind)]
+        return self.async_abort(reason="move_stopped" if stopped else "move_finished")
+
+    async def async_step_stop_move_back(self, user_input=None):
+        return await self.async_step_init()
 
     async def async_step_delete_media(self, user_input=None):
         """Choose which saved media to delete permanently; the Collection only if ticked."""
@@ -465,6 +600,8 @@ class BirdfyArchiveOptionsFlow(_StorageSteps, OptionsFlowWithReload):
             collection = bool(user_input.get("delete_collection"))
             if not ticked:
                 errors["base"] = "nothing_selected"
+            elif any(kind in self._moves() for kind in ticked):
+                errors["base"] = "delete_while_moving"
             elif any(summary[kind] is None for kind in ticked):
                 errors["base"] = "delete_unreadable"
             else:
@@ -548,6 +685,8 @@ class BirdfyArchiveOptionsFlow(_StorageSteps, OptionsFlowWithReload):
                 problems.append(f"The {label} storage couldn't be reached, so no {label} were deleted.")
             elif result["status"] == "moved":
                 problems.append(f"The {label} storage location changed, so no {label} were deleted.")
+            elif result["status"] == "moving":
+                problems.append(f"Saved {label} are being moved to a new location, so no {label} were deleted.")
         if not deleted:
             return self.async_abort(
                 reason="media_not_deleted",
@@ -565,9 +704,12 @@ class BirdfyArchiveOptionsFlow(_StorageSteps, OptionsFlowWithReload):
         return await self._edit("video", "videos", user_input)
 
     async def async_step_history(self, user_input=None):
-        settings = {**DEFAULTS, **self.config_entry.options}
+        settings = self._current()
         errors = {}
         if user_input is not None:
+            archive = self._archive()
+            if archive is not None and archive._move_requested:
+                return self.async_abort(reason="settings_changed")
             try:
                 return self.async_create_entry(data=_settings(settings, user_input))
             except (ValueError, OverflowError):
@@ -577,7 +719,10 @@ class BirdfyArchiveOptionsFlow(_StorageSteps, OptionsFlowWithReload):
         )
 
     async def _edit(self, kind, step, user_input):
-        settings = self._draft or {**DEFAULTS, **self.config_entry.options}
+        if self._base is None:
+            self._base = self._current()  # what the form started from
+        self._kind = kind
+        settings = self._draft or self._base
         self._draft = None
         result, form = await self._storage_form(kind, step, settings, user_input, _usage(self.hass))
         if form:
@@ -585,11 +730,103 @@ class BirdfyArchiveOptionsFlow(_StorageSteps, OptionsFlowWithReload):
 
         async def back(chosen):
             self._draft = chosen
+            self._move = None
             return await self._edit(kind, step, None)
 
-        return await self._check_deletions(
-            kind, result, self._save, back, {**DEFAULTS, **self.config_entry.options}
+        current = self._current()
+        moving = self._moves().get(kind)
+        if moving:
+            if result[f"{kind}_media_mount"] != current[f"{kind}_media_mount"]:
+                # One move at a time: the settings stay as they were until it's done or stopped.
+                return await self._storage_view(
+                    kind, step, {**result, f"{kind}_media_mount": current[f"{kind}_media_mount"]},
+                    {"base": "move_in_progress"}, _usage(self.hass), False,
+                )
+            # Files still on their way count toward the new limits too.
+            return await self._check_deletions(kind, result, self._save, back, current, Path(moving["from"]))
+        if result[f"{kind}_media_mount"] != current[f"{kind}_media_mount"] and self._archive() is not None:
+            source = _root(kind, current[f"{kind}_media_mount"])
+            texts = await self.hass.async_add_executor_job(_move_texts, kind, source, result[f"{kind}_media_mount"])
+            if texts:
+                self._move_offer = (kind, result, back, source, texts.pop("room_ok"))
+                self._move_text = texts
+                return await self.async_step_move_files()
+        return await self._check_deletions(kind, result, self._save, back, current)
+
+    def _current(self):
+        """The settings the archive runs with, an older entry's data included."""
+        return {**DEFAULTS, **self.config_entry.data, **self.config_entry.options}
+
+    def _archive(self):
+        entry = self.config_entry
+        return getattr(entry, "runtime_data", None) if entry.state == ConfigEntryState.LOADED else None
+
+    async def async_step_move_files(self, user_input=None):
+        if self._move_offer is None:
+            return self.async_abort(reason="nothing_to_confirm")
+        room = self._move_offer[4]
+        return self.async_show_menu(
+            step_id="move_files",
+            menu_options=["move_now", "move_leave", "move_back"] if room else ["move_leave", "move_back"],
+            description_placeholders=self._move_text,
         )
 
+    async def _after_move_choice(self, move):
+        if self._move_offer is None:
+            return self.async_abort(reason="nothing_to_confirm")
+        kind, settings, back, source, _ = self._move_offer
+        self._move_offer = None
+        self._move = (kind, source) if move else None
+        return await self._check_deletions(
+            kind, settings, self._save, back, self._current(),
+            source if move else None,
+        )
+
+    async def async_step_move_now(self, user_input=None):
+        return await self._after_move_choice(True)
+
+    async def async_step_move_leave(self, user_input=None):
+        return await self._after_move_choice(False)
+
+    async def async_step_move_back(self, user_input=None):
+        if self._move_offer is None:
+            return self.async_abort(reason="nothing_to_confirm")
+        _, settings, back, _, _ = self._move_offer
+        self._move_offer = None
+        return await back(settings)
+
     async def _save(self, settings):
+        # Save only what this form changed, on top of what's saved now, so another
+        # window's changes (another archive's location, say) aren't undone.
+        fresh = self._current()
+        base = self._base or fresh
+        changed = {key: value for key, value in settings.items() if base.get(key) != value}
+        archive = self._archive()
+        mine = set(changed) | ({key for key in fresh if _belongs(key, self._kind)} if self._kind else set())
+        clash = archive is not None and (archive._move_requested or any(
+            f"{kind}_media_mount" in changed and archive._active_move(kind) for kind in ("photo", "video")
+        ))
+        # Anything about this archive changed elsewhere since the form opened: what was
+        # checked here (the deletion preview, the move) may no longer hold.
+        if clash or any(fresh.get(key) != base.get(key) for key in mine):
+            self._move = None
+            return self.async_abort(reason="settings_changed")
+        settings = {**fresh, **changed}
+        if self._move is not None:
+            kind, source = self._move
+            self._move = None
+            if archive is None or _root(kind, fresh[f"{kind}_media_mount"]) != source:
+                return self.async_abort(reason="settings_changed")
+            if not await archive.async_request_move(kind, source, _root(kind, settings[f"{kind}_media_mount"])) \
+                    or self._archive() is not archive:
+                return self.async_abort(reason="settings_changed")
+            label = "videos" if kind == "video" else "photos"
+            persistent_notification.async_create(
+                self.hass,
+                f"Moving saved {label} from {_location(_mount_of(source))} to "
+                f"{_location(settings[f'{kind}_media_mount'])}. They're moved a little at a time in the "
+                "background, and new downloads to the new location wait until it's done. "
+                "This notification is replaced when the move is finished.",
+                title="Birdfy saved media", notification_id=f"{DOMAIN}_move_{kind}",
+            )
         return self.async_create_entry(data=settings)

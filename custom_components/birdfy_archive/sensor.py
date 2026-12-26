@@ -16,6 +16,7 @@ from urllib.parse import quote, unquote
 
 from aiohttp import ClientResponseError
 import voluptuous as vol
+from homeassistant.components import persistent_notification
 from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
@@ -32,10 +33,11 @@ from .storage import (
     _archive_files, _archive_path, _archive_usage, _collected, _collection_files, _is_media_name,
     PartlyDeleted, _delete_saved, _plain_file, _remove_leftovers, _tidy,
     _collection_usage, _move, _past_limit, _prune_media, _require_storage, _storage_available,
-    _storage_free,
+    _storage_free, MoveInProgress, NoRoom, SameStorage, _archive_roots_ok, _finish_move, _move_list,
+    _stage_move,
 )
 from .history import (
-    PAGE_SIZE, async_cloud_counts, async_cloud_species, async_event_page,
+    async_cloud_counts, async_cloud_species, async_event_page,
     is_bird, media_reference, restore_event,
 )
 
@@ -67,6 +69,9 @@ MAX_PHOTO_SIZE = 30 * 1024 * 1024
 MEDIA_GONE_ATTEMPTS = 5
 CATCH_UP_INTERVAL = timedelta(hours=6)
 CATCH_UP_MAX_PAGES = 20
+# Moving saved files to a new location: so long at each scan, a file at a time.
+MOVE_SECONDS_PER_SCAN = 90
+CATCH_UP_MAX_ERRORS = 8  # with waits of 10, 20, 30 ... minutes: about 5 hours in all
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
     vol.Optional("photo_media_mount", default=""): vol.Match(r"^(?:[A-Za-z0-9_]+)?$"),
     vol.Optional("video_media_mount", default=""): vol.Match(r"^(?:[A-Za-z0-9_]+)?$"),
@@ -329,6 +334,11 @@ def _summary(events, month, first=None, start=None, end=None):
     else:
         selected = [event for event in events.values() if start <= event["day"] <= end]
     counts = Counter(species for event in selected for species in event["species"])
+    hours = [0] * 24
+    for event in selected:
+        hour = _local_hour(event.get("timestamp"))
+        if hour is not None:
+            hours[hour] += 1
     ordered = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
     extra = {"start": start, "end": end} if end else {}
     if first is not None and start:
@@ -342,7 +352,106 @@ def _summary(events, month, first=None, start=None, end=None):
         "top_species": next(iter(ordered), None),
         "days_with_visits": len({event["day"] for event in selected}),
         "photos_saved": sum(len(event.get("photos", {})) for event in selected),
+        "hours": hours,
     }
+
+
+MAX_STALLS = 3
+
+
+def _page_step(progress, events, count, cursor):
+    """After a page of history: "next" to read on, "done", or "stalled" (ha-birdfy's rules).
+
+    progress holds the cursor, or the end of the window ("end_ms") for cameras that send
+    no cursor, the oldest moment read so far, the start of the range and a stall count.
+    """
+    start = progress.get("start_ms")
+    oldest = min((int(event.timestamp * 1000) for event in events), default=None)
+    previous = progress.get("oldest_ms")
+    progressed = oldest is not None and (previous is None or oldest < previous)
+    if oldest is not None:
+        progress["oldest_ms"] = oldest if previous is None else min(oldest, previous)
+    if not count or (start is not None and oldest is not None and oldest < start):
+        return "done"
+    if cursor and cursor != progress.get("cursor"):
+        progress["cursor"] = cursor
+        progress.pop("stalls", None)
+        return "next"
+    if not cursor and progress.get("cursor"):
+        return "done"  # a camera that pages with a cursor sends none on its last page
+    if oldest is None:
+        return "done"
+    if not cursor and progressed:
+        # No cursor: step the end of the window back. It keeps the oldest moment, so
+        # visits sharing it that did not fit on this page are read next.
+        progress["end_ms"] = oldest + 1
+        progress.pop("stalls", None)
+        return "next"
+    if not cursor and "end_ms" in progress and all(
+        progress["end_ms"] - 1 <= int(event.timestamp * 1000) <= progress["end_ms"] for event in events
+    ):
+        # Only visits at the very end of the window came back: move past that moment.
+        if start is not None and oldest - 1 < start:
+            return "done"
+        progress["end_ms"] = oldest - 1
+        progress.pop("stalls", None)
+        return "next"
+    progress["stalls"] = progress.get("stalls", 0) + 1
+    return "stalled"
+
+
+def _local_hour(timestamp):
+    """The hour of a visit, as recorded in local time ("2026-12-25T10:15:00-05:00")."""
+    try:
+        hour = int(str(timestamp)[11:13])
+    except ValueError:
+        return None
+    return hour if 0 <= hour < 24 else None
+
+
+def _life_list_result(events, camera=""):
+    """The life list and where the saved history starts, for the card."""
+    serials = {}
+
+    def matches(key):
+        serial = key.split(":", 1)[0]
+        if serial not in serials:
+            serials[serial] = _camera_id(serial)
+        return serials[serial] == camera
+
+    visits = {key: event for key, event in _visits(events).items() if not camera or matches(key)}
+    days = [event.get("day") for event in visits.values() if isinstance(event.get("day"), str)]
+    return {"species": _life_list(visits), "earliest_saved_visit": min(days, default=None)}
+
+
+def _life_list(events, camera=""):
+    """Every species in the saved visits, with visits and first and last sighting.
+
+    Ordered by first sighting, so the list reads like a birder's life list.
+    """
+    found = {}
+    for key, event in _visits(events).items():
+        if camera and _camera_id(key.split(":", 1)[0]) != camera:
+            continue
+        moment = dt_util.parse_datetime(str(event.get("timestamp") or ""))
+        if moment is None:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=dt_util.get_default_time_zone())
+        for name in event.get("species") or []:
+            entry = found.setdefault(name, {"species": name, "visits": 0, "first": moment, "last": moment})
+            entry["visits"] += 1
+            entry["first"] = min(entry["first"], moment)
+            entry["last"] = max(entry["last"], moment)
+    return [
+        {
+            "species": entry["species"],
+            "visits": entry["visits"],
+            "first_seen": entry["first"].isoformat(),
+            "last_seen": entry["last"].isoformat(),
+        }
+        for entry in sorted(found.values(), key=lambda entry: (entry["first"], entry["species"]))
+    ]
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
@@ -414,6 +523,9 @@ class BirdfyArchiveSensor(SensorEntity):
         # Archives measured since their figures were last recorded for the removal notice.
         self._measured = set()
         self._deleting_media = 0
+        self._move_requested = False
+        self._cancelling_move = 0
+        self._unloading = False
         # Archives whose unfinished downloads from before this start were removed.
         self._leftovers_cleared = set()
         self._files_lock = asyncio.Lock()
@@ -428,13 +540,30 @@ class BirdfyArchiveSensor(SensorEntity):
         stored = await self._store.async_load()
         if isinstance(stored, dict) and isinstance(stored.get("events"), dict):
             self._data = stored
+        elif stored is not None:
+            # The next save replaces the file, so keep a copy: Birdfy only has recent visits.
+            backup = Store(self._hass, 1, f"{self._store.key}.unreadable")
+            await backup.async_save(stored)
+            _LOGGER.warning(
+                "Ignoring the stored Birdfy archive history: it has an unexpected format. "
+                "A copy was kept in .storage/%s", backup.key,
+            )
         self._configure_history_import()
+        moves = self._data.get("moves")
+        if isinstance(moves, dict):
+            # A move recorded for a location this archive no longer uses was never started
+            # (or was replaced): it must not wake up if that location is chosen again later.
+            for kind in list(moves):
+                if kind not in ("photo", "video") or self._active_move(kind) is None:
+                    moves.pop(kind, None)
+                    persistent_notification.async_dismiss(self._hass, f"{DOMAIN}_move_{kind}")
         await self._store.async_save(self._data)
         self._update_summary()
         self._unsub = async_track_time_interval(self._hass, self._schedule, SCAN_INTERVAL)
         self._schedule(None)
 
     async def async_will_remove_from_hass(self):
+        self._unloading = True
         if self._unsub:
             self._unsub()
         if self._task and not self._task.done():
@@ -466,6 +595,11 @@ class BirdfyArchiveSensor(SensorEntity):
             month, date, species, offset, limit, camera, self._camera_names(), motion, collection
         )
 
+    async def async_life_list(self, camera=""):
+        """The life list for the card: every species seen, for one camera or all."""
+        events = dict(self._data["events"])
+        return await self._hass.async_add_executor_job(_life_list_result, events, camera)
+
     def _relative_from_id(self, kind, media_content_id):
         """The file's place in its archive from a gallery media ID; ValueError if foreign."""
         root = self._video_root if kind == "video" else self._photo_root
@@ -478,6 +612,11 @@ class BirdfyArchiveSensor(SensorEntity):
         return root, relative
 
     async def async_collection(self, kind, media_content_id, save, confirm=False):
+        if self._active_move(kind) or self._move_requested:
+            raise MoveInProgress(kind)
+        return await self._change_collection(kind, media_content_id, save, confirm)
+
+    async def _change_collection(self, kind, media_content_id, save, confirm):
         """Save a gallery file to the Collection, or take it back out.
 
         Taking out a file the limits would then delete needs confirm=True; without it
@@ -571,6 +710,9 @@ class BirdfyArchiveSensor(SensorEntity):
                 extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
                 if str(root) != str(expected):
                     results[kind] = {"status": "moved", "count": 0, "bytes": 0}
+                    continue
+                if self._active_move(kind) or self._move_requested:
+                    results[kind] = {"status": "moving", "count": 0, "bytes": 0}
                     continue
                 try:
                     count, size = await self._locked_job(_delete_saved, root, extensions, collection)
@@ -667,8 +809,8 @@ class BirdfyArchiveSensor(SensorEntity):
 
     @callback
     def _schedule(self, _now):
-        if self._deleting_media:
-            return  # no scan, and so no downloads, while saved media is being deleted
+        if self._deleting_media or self._move_requested or self._cancelling_move:
+            return  # no scan while saved media is being deleted, or before a reload for a move
         if self._task is None or self._task.done():
             self._task = self._hass.async_create_task(self._scan())
 
@@ -750,6 +892,8 @@ class BirdfyArchiveSensor(SensorEntity):
             "video_storage_available": self._video_available,
             "video_retention_days": self._video_days,
             "video_storage_limit_gib": self._video_limit_gib,
+            "photo_moving_from": self._moving_from("photo"),
+            "video_moving_from": self._moving_from("video"),
         }
 
     def _camera_summaries(self, today, previous, months, first=None, week=None):
@@ -859,35 +1003,23 @@ class BirdfyArchiveSensor(SensorEntity):
             for _ in range(HISTORY_PAGES_PER_SCAN):
                 try:
                     events, next_cursor, count = await async_event_page(coordinator.api, serial, progress)
-                    oldest = min((int(event.timestamp * 1000) for event in events), default=None)
                     for event in events:
                         self._record_event(serial, event)
                     progress.pop("error", None)
                     progress["pages"] += 1
-                    previous_oldest = progress.get("oldest_ms")
-                    if oldest is not None:
-                        progress["oldest_ms"] = min(oldest, previous_oldest or oldest)
-                    previous_cursor = progress.get("cursor")
-                    if not count:
+                    progress["start_ms"] = self._history_start_ms
+                    step = _page_step(progress, events, count, next_cursor)
+                    if step == "done":
                         progress["complete"] = True
-                    elif self._history_start_ms and oldest and oldest <= self._history_start_ms:
-                        progress["complete"] = True
-                    elif next_cursor and next_cursor != previous_cursor:
-                        progress["cursor"] = next_cursor
-                    elif count >= PAGE_SIZE and oldest and (previous_oldest is None or oldest < previous_oldest):
-                        # Some devices omit the cursor; move the end boundary backward. It
-                        # keeps the oldest moment, so visits sharing it that did not fit on
-                        # this page are read next (repeats are deduplicated by event ID).
-                        progress.pop("cursor", None)
-                        progress["end_ms"] = oldest + 1
-                    elif count >= PAGE_SIZE and oldest and not next_cursor and oldest - 1 < progress.get("end_ms", float("inf")):
-                        # A full page at a single moment: move past it to read anything older.
-                        progress["end_ms"] = oldest - 1
-                    elif next_cursor and next_cursor == previous_cursor:
-                        progress["error"] = "Cloud pagination stopped making progress"
-                        progress["complete"] = True
-                    else:
-                        progress["complete"] = True
+                    elif step == "stalled":
+                        # Try again on the next scan, but give up after a few tries so a
+                        # stuck import can't go on forever.
+                        if progress["stalls"] >= MAX_STALLS:
+                            progress["error"] = "Cloud pagination stopped making progress"
+                            progress["complete"] = True
+                            _LOGGER.warning("Birdfy history paging made no progress; import finished early")
+                        await self._store.async_save(self._data)
+                        break
                     await self._store.async_save(self._data)
                     if progress.get("complete"):
                         break
@@ -918,51 +1050,84 @@ class BirdfyArchiveSensor(SensorEntity):
         last = self._last_catch_up.get(serial)
         return not was_connected or last is None or dt_util.utcnow() - last >= CATCH_UP_INTERVAL
 
-    async def _catch_up(self, serial, coordinator):
-        """Recover visits newer than the newest saved one that fell outside the recent-events window."""
+    def _newest_saved(self, serial):
+        """The newest visit saved for a camera, as a Unix time, or None."""
         prefix = f"{serial}:"
-        newest = max((
+        return max((
             record["media"]["timestamp"] for key, record in self._data["events"].items()
-            if key.startswith(prefix) and record.get("media", {}).get("timestamp")
+            if key.startswith(prefix) and isinstance(record.get("media"), dict) and record["media"].get("timestamp")
         ), default=None)
-        if newest is None:
-            # Nothing saved yet to measure a gap from; live events start the record.
-            self._last_catch_up[serial] = dt_util.utcnow()
-            return False
-        # A minute of overlap; deduplication by event ID absorbs the repeats.
-        progress = {"start_ms": int(newest * 1000) - 60_000}
+
+    async def _catch_up(self, serial, coordinator, newest):
+        """Recover the visits between the newest saved one and now.
+
+        newest is taken before this scan records the live events, so the gap they would
+        hide is still read. Birdfy lists newest first, so an unfinished catch-up is kept
+        (in the history file) and resumed, rather than started again from the newest visit.
+        """
+        pending = self._data.setdefault("catch_up", {})
+        progress = pending.get(serial)
+        now_ms = int(dt_util.utcnow().timestamp() * 1000)
+        if not isinstance(progress, dict):
+            if newest is None:
+                # Nothing saved yet to measure a gap from; live events start the record.
+                self._last_catch_up[serial] = dt_util.utcnow()
+                return False
+            # A minute of overlap; deduplication by event ID absorbs the repeats. top_ms
+            # is where this catch-up began reading.
+            progress = pending[serial] = {"start_ms": int(newest * 1000) - 60_000, "top_ms": now_ms}
+        # Resumed in a later scan: another gap may have opened above it meanwhile.
+        resumed = "oldest_ms" in progress
         changed = False
+        retry = None
         try:
             for _ in range(CATCH_UP_MAX_PAGES):
                 events, next_cursor, count = await async_event_page(coordinator.api, serial, progress)
+                progress.pop("errors", None)
                 for event in events:
                     changed = self._record_event(serial, event) or changed
-                oldest = min((int(event.timestamp * 1000) for event in events), default=None)
-                if count < PAGE_SIZE:
+                step = _page_step(progress, events, count, next_cursor)
+                if step == "done":
+                    if resumed and isinstance(progress.get("top_ms"), int):
+                        # Read again from where it began up to now, so visits missed while
+                        # it was unfinished are found too.
+                        pending[serial] = {"start_ms": progress["top_ms"] - 60_000, "top_ms": now_ms}
+                        retry = timedelta(0)
+                    else:
+                        pending.pop(serial, None)
                     break
-                if next_cursor and next_cursor != progress.get("cursor"):
-                    progress["cursor"] = next_cursor
-                elif oldest and oldest > progress["start_ms"] and oldest + 1 < progress.get("end_ms", float("inf")):
-                    # Keep the oldest moment, so visits sharing it are read next.
-                    progress.pop("cursor", None)
-                    progress["end_ms"] = oldest + 1
-                elif oldest and oldest > progress["start_ms"] and oldest - 1 < progress.get("end_ms", float("inf")):
-                    # A full page at a single moment: move past it.
-                    progress.pop("cursor", None)
-                    progress["end_ms"] = oldest - 1
-                else:
+                if step == "stalled":
+                    if progress["stalls"] >= MAX_STALLS:
+                        _LOGGER.warning("Birdfy catch-up made no progress; finished early")
+                        pending.pop(serial, None)
+                    else:
+                        retry = timedelta(minutes=10)
                     break
                 await asyncio.sleep(0.4)
             else:
-                _LOGGER.warning("Birdfy catch-up stopped after %s pages", CATCH_UP_MAX_PAGES)
+                # Plenty more to read: carry on at the next scan.
+                retry = timedelta(0)
         except asyncio.CancelledError:
+            self._last_catch_up.pop(serial, None)  # carry on at the next scan
             raise
         except Exception as err:
-            _LOGGER.warning("Birdfy catch-up paused: %s", type(err).__name__)
-            # Retry in about ten minutes rather than on every scan.
-            self._last_catch_up[serial] = dt_util.utcnow() - CATCH_UP_INTERVAL + timedelta(minutes=10)
-            return changed
-        self._last_catch_up[serial] = dt_util.utcnow()
+            errors = progress["errors"] = progress.get("errors", 0) + 1
+            if progress.get("cursor") and "oldest_ms" in progress:
+                # The saved cursor may no longer be accepted: read on by time instead.
+                progress.pop("cursor", None)
+                progress["end_ms"] = progress["oldest_ms"] + 1
+            if errors >= CATCH_UP_MAX_ERRORS:
+                _LOGGER.warning("Birdfy catch-up gave up after %s failed tries: %s", errors, type(err).__name__)
+                pending.pop(serial, None)
+            else:
+                _LOGGER.warning("Birdfy catch-up paused: %s", type(err).__name__)
+                retry = timedelta(minutes=10 * errors)  # waits longer each time
+        if retry is None:
+            self._last_catch_up[serial] = dt_util.utcnow()
+        else:
+            # Due again after the wait (the catch-up continues from where it stopped).
+            self._last_catch_up[serial] = dt_util.utcnow() - CATCH_UP_INTERVAL + retry
+        await self._store.async_save(self._data)
         return changed
 
     async def _scan(self):
@@ -981,6 +1146,9 @@ class BirdfyArchiveSensor(SensorEntity):
         coordinators = {}
         recent_objects = {}
         was_connected = self._source_connected
+        if not was_connected:
+            # Every camera is due a catch-up, and stays due if this scan is stopped partway.
+            self._last_catch_up.clear()
         self._source_connected = False
         time_source = None
         for entry in self._hass.config_entries.async_entries(SOURCE_DOMAIN):
@@ -999,6 +1167,7 @@ class BirdfyArchiveSensor(SensorEntity):
                     if names.get(serial) != name.strip():
                         names[serial] = name.strip()
                         changed = True
+                newest = self._newest_saved(serial)  # before the live events below
                 recent = {event.alarm_id: event for event in device_state.recent_events}
                 recent.update(device_state.today_visits)
                 for event in recent.values():
@@ -1006,7 +1175,7 @@ class BirdfyArchiveSensor(SensorEntity):
                     recent_objects[f"{serial}:{event.alarm_id}"] = event
                 await self._import_history(serial, coordinator)
                 if self._catch_up_due(serial, was_connected):
-                    changed = await self._catch_up(serial, coordinator) or changed
+                    changed = await self._catch_up(serial, coordinator, newest) or changed
         for key, record in events.items() if self._save_photos or video_enabled else ():
             serial = key.split(":", 1)[0]
             coordinator = coordinators.get(serial)
@@ -1028,8 +1197,11 @@ class BirdfyArchiveSensor(SensorEntity):
             self._photo_available = await self._hass.async_add_executor_job(_storage_available, self._photo_root)
             self._video_available = await self._hass.async_add_executor_job(_storage_available, self._video_root)
             await self._clear_leftovers()
+            # An archive whose saved files are still being moved to it waits: no limits
+            # (they'd judge half the files) and no downloads until the move is done.
+            moving = await self._continue_moves()
             photo_low = True
-            if self._photo_available:
+            if self._photo_available and "photo" not in moving:
                 try:
                     await self._prune_photos(photo_cutoff)
                     photo_low = self._photo_free < STOP_FREE_SPACE
@@ -1081,7 +1253,7 @@ class BirdfyArchiveSensor(SensorEntity):
                     await self._prune_photos(photo_cutoff)
                 except OSError:
                     self._photo_available = False
-            if self._video_available:
+            if self._video_available and "video" not in moving:
                 try:
                     await self._prune_videos(cutoff, video_limit)
                     video_low = self._video_free < STOP_FREE_SPACE
@@ -1142,6 +1314,219 @@ class BirdfyArchiveSensor(SensorEntity):
         """Apply the photo limits and refresh the space figures."""
         async with self._files_lock:
             await self._prune_photos_locked(cutoff)
+
+    def _active_move(self, kind):
+        """The move of saved files into this archive's location, if one is under way."""
+        move = (self._data.get("moves") or {}).get(kind)
+        root = self._video_root if kind == "video" else self._photo_root
+        if isinstance(move, dict) and move.get("to") == str(root) and isinstance(move.get("from"), str):
+            return move
+        return None
+
+    def _moving_from(self, kind):
+        move = self._active_move(kind)
+        return move["from"] if move else None
+
+    async def _stop_scan(self):
+        if self._task and not self._task.done():
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+
+    async def async_request_move(self, kind, source, dest):
+        """Remember to move the saved files at source to dest, the archive's new location.
+
+        Called by the settings just before they reload the archive with the new
+        location; the move itself runs in the background, a little at each scan.
+        """
+        self._move_requested = True  # this archive is about to reload: it moves nothing
+        moves = self._data.setdefault("moves", {})
+        try:
+            await self._stop_scan()
+            async with self._files_lock:
+                if self._unloading:
+                    # Reloaded meanwhile: its successor saved the history without this.
+                    self._move_requested = False
+                    return False
+                moves[kind] = {"from": str(source), "to": str(dest), "moved": 0, "bytes": 0}
+                await self._store.async_save(self._data)
+            return True
+        except BaseException:
+            # Not recorded, so there'll be no reload for it: carry on as before.
+            moves.pop(kind, None)
+            self._move_requested = False
+            raise
+
+    async def async_cancel_move(self, kind):
+        """Stop a move: files already moved stay at the new location, the rest where they were."""
+        if self._active_move(kind) is None:
+            return None
+        self._cancelling_move += 1  # no new scan until it's stopped
+        try:
+            await self._stop_scan()
+            async with self._files_lock:
+                move = self._active_move(kind)  # it may have finished meanwhile
+                if move is None:
+                    return None
+                self._data["moves"].pop(kind, None)
+                self._leftovers_cleared.discard(kind)  # an unfinished copy may be left
+                await self._store.async_save(self._data)
+                try:
+                    await self._measure(kind)
+                except OSError:
+                    pass
+        finally:
+            self._cancelling_move -= 1
+        label = "videos" if kind == "video" else "photos"
+        root = self._video_root if kind == "video" else self._photo_root
+        persistent_notification.async_create(
+            self._hass,
+            f"Moving saved {label} was stopped. {move['moved']:,} were moved to {self._location_name(root)}; "
+            f"any others are still in {move['from']}.",
+            title="Birdfy saved media", notification_id=f"{DOMAIN}_move_{kind}",
+        )
+        self._update_summary()
+        self.async_write_ha_state()
+        return move
+
+    def _move_note(self, kind, move, problem, text):
+        """Say once why a move is waiting."""
+        if move.get("problem") == problem:
+            return
+        move["problem"] = problem
+        _LOGGER.warning("Moving saved Birdfy %s is waiting: %s", kind, problem)
+        persistent_notification.async_create(
+            self._hass, text, title="Birdfy saved media", notification_id=f"{DOMAIN}_move_{kind}"
+        )
+
+    async def _continue_moves(self):
+        """Carry on with any move of saved files; returns the archives still moving."""
+        moves = self._data.get("moves")
+        if not isinstance(moves, dict):
+            return set()
+        if self._move_requested:
+            return {"photo", "video"}
+        still = set()
+        for kind in ("photo", "video"):
+            move = self._active_move(kind)
+            if move is None:
+                continue  # none, or one for another location (the settings deal with that)
+            root = self._video_root if kind == "video" else self._photo_root
+            source = Path(move["from"])
+            extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
+            label = "videos" if kind == "video" else "photos"
+            where = self._location_name(root)
+            if not _archive_roots_ok(source, root):
+                moves.pop(kind, None)
+                persistent_notification.async_dismiss(self._hass, f"{DOMAIN}_move_{kind}")
+                await self._store.async_save(self._data)
+                continue
+            try:
+                files = await self._locked_job(_move_list, source, root, extensions)
+            except SameStorage:
+                moves.pop(kind, None)
+                await self._store.async_save(self._data)
+                persistent_notification.async_create(
+                    self._hass,
+                    f"Nothing was moved: {source} and {where} are the same storage, so the saved {label} are already there.",
+                    title="Birdfy saved media", notification_id=f"{DOMAIN}_move_{kind}",
+                )
+                continue
+            except OSError:
+                self._move_note(kind, move, "unavailable", (
+                    f"Moving saved {label} to {where} is waiting: {source} or {where} isn't available. "
+                    f"{move['moved']:,} moved so far. It carries on by itself when both are back, or you can stop "
+                    "it in the archive's settings (Configure)."))
+                await self._store.async_save(self._data)
+                still.add(kind)
+                continue
+            deadline = time.monotonic() + MOVE_SECONDS_PER_SCAN
+            conflicts = 0
+            done = True
+            retry = False
+            stopped = False
+            for index, relative in enumerate(files):
+                if index and time.monotonic() > deadline:
+                    done = False
+                    break
+                try:
+                    # The copy is made without the file lock; only putting it in place
+                    # and deleting the original take it.
+                    temporary, length, conflict = await self._locked_job(
+                        _stage_move, source, root, relative, STOP_FREE_SPACE
+                    )
+                    if conflict:
+                        outcome, copied = "conflict", 0
+                    else:
+                        async with self._files_lock:
+                            if self._active_move(kind) is not move:
+                                # Stopped meanwhile: leave this one where it was.
+                                if temporary is not None:
+                                    with suppress(OSError):
+                                        await self._locked_job(temporary.unlink, True)
+                                stopped = True
+                                break
+                            outcome, copied = await self._locked_job(
+                                _finish_move, source, root, relative, temporary, length
+                            )
+                except asyncio.CancelledError:
+                    self._leftovers_cleared.discard(kind)  # a copy cut short is tidied next time
+                    raise
+                except NoRoom:
+                    self._move_note(kind, move, "no_room", (
+                        f"Moving saved {label} to {where} has stopped: it has too little free space left. "
+                        f"{move['moved']:,} moved so far; the rest are still where they were. Free some space "
+                        "there and the move carries on by itself, or stop it in the archive's settings."))
+                    done = False
+                    break
+                except OSError:
+                    self._move_note(kind, move, "unavailable", (
+                        f"Moving saved {label} to {where} is waiting: {source} or {where} isn't answering. "
+                        f"{move['moved']:,} moved so far. It carries on by itself, or you can stop it in the "
+                        "archive's settings (Configure)."))
+                    self._leftovers_cleared.discard(kind)
+                    done = False
+                    break
+                if outcome == "moved":
+                    move["moved"] += 1
+                    move["bytes"] += copied
+                    if move.pop("problem", None):
+                        persistent_notification.async_create(
+                            self._hass,
+                            f"Moving saved {label} to {where} is under way again. {move['moved']:,} moved so far.",
+                            title="Birdfy saved media", notification_id=f"{DOMAIN}_move_{kind}",
+                        )
+                elif outcome == "conflict":
+                    conflicts += 1
+                elif outcome == "retry":
+                    retry = True
+                if index % 50 == 49:
+                    await self._store.async_save(self._data)
+            if stopped:
+                continue  # whoever stopped it has said so
+            if not done or retry:
+                await self._store.async_save(self._data)
+                still.add(kind)
+                continue
+            moves.pop(kind, None)
+            await self._store.async_save(self._data)
+            async with self._files_lock:
+                try:
+                    await self._measure(kind)
+                except OSError:
+                    pass
+            text = f"{move['moved']:,} saved {label} ({move['bytes'] / 1024**3:.2f} GB copied) were moved to {where}."
+            if conflicts:
+                text += (f" {conflicts:,} were left in {source} because a different file with the same "
+                         "name is already at the new location.")
+            persistent_notification.async_create(
+                self._hass, text, title="Birdfy saved media", notification_id=f"{DOMAIN}_move_{kind}"
+            )
+        return still
+
+    @staticmethod
+    def _location_name(root):
+        return root.parent.name if root.parent != ARCHIVE.parent else "Home Assistant storage"
 
     async def _clear_leftovers(self):
         """Once per start and archive, before its first download: remove unfinished files.

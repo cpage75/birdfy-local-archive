@@ -59,7 +59,8 @@
     },
     "error": {
       "invalid_limit": "Enter a valid number of days or GB, or choose one of the available options.",
-      "storage_unreadable": "The saved media at this location can't be read right now, so it isn't possible to check what the new limits would delete. Try again later, or choose another location."
+      "storage_unreadable": "The saved media at this location can't be read right now, so it isn't possible to check what the new limits would delete. Try again later, or choose another location.",
+      "storage_not_media": "{storage} is set up as {usage} storage. Birdfy Local Archive can only save to network storage used for Media, because the gallery and the media browser only read files there. In Settings → System → Storage, select {storage} and change its usage to Media (if that can't be changed, remove it and add it again as Media), then choose it here."
     },
     "abort": {
       "already_configured": "Birdfy Local Archive is already configured.",
@@ -76,12 +77,13 @@
           "photos": "Photo storage and retention",
           "videos": "Video storage and retention",
           "history": "History import",
-          "delete_media": "Delete saved media"
+          "delete_media": "Delete saved media",
+          "stop_move": "Stop moving saved files"
         }
       },
       "photos": {
         "title": "Photo archive",
-        "description": "{photos} photos saved · {photo_size} currently used.\n\n{space}\n\nChanging the storage location requires copying existing photos to the new location.",
+        "description": "{photos} photos saved · {photo_size} currently used.\n\n{space}\n\nIf you change the storage location, you're asked whether to move the saved photos there.",
         "data": {
           "save_photos": "Save visit photos",
           "save_motion": "Save motion events",
@@ -99,7 +101,7 @@
       },
       "videos": {
         "title": "Video archive",
-        "description": "{videos} videos saved · {video_size} currently used.\n\n{space}\n\nChanging the storage location requires copying existing clips to the new location.",
+        "description": "{videos} videos saved · {video_size} currently used.\n\n{space}\n\nIf you change the storage location, you're asked whether to move the saved clips there.",
         "data": {
           "save_videos": "Save visit videos",
           "video_media_mount": "Save videos to",
@@ -152,6 +154,23 @@
           "delete_now": "Delete permanently",
           "delete_cancel": "Go back"
         }
+      },
+      "move_files": {
+        "title": "Move the saved files too?",
+        "description": "You chose {new}. {old} holds {amount} saved by Birdfy Local Archive{collection}.\n\n**Move them**: they're copied to {new} a little at a time in the background, and each one is checked before the original is deleted. New downloads to {new} wait until the move is done, and a notification says when it's finished.\n\n**Leave them**: they stay on {old}, but the gallery, the Collection and the limits only use files at the new location.\n\n{room}",
+        "menu_options": {
+          "move_now": "Move them",
+          "move_leave": "Leave them where they are",
+          "move_back": "Go back"
+        }
+      },
+      "stop_move": {
+        "title": "Stop moving saved files?",
+        "description": "{moves}\n\nFiles already moved stay at the new location; the rest stay where they are. The gallery, the Collection and the limits only use the new location.",
+        "menu_options": {
+          "stop_move_now": "Stop the move",
+          "stop_move_back": "Keep moving"
+        }
       }
     },
     "error": {
@@ -159,14 +178,21 @@
       "storage_unreadable": "The saved media at this location can't be read right now, so it isn't possible to check what the new limits would delete. Try again later, or choose another location.",
       "nothing_selected": "Choose photos, videos or both.",
       "nothing_to_delete": "There are no saved files to delete.",
-      "delete_unreadable": "The selected storage can't be read right now, so nothing can be deleted there. Try again once it's available."
+      "delete_unreadable": "The selected storage can't be read right now, so nothing can be deleted there. Try again once it's available.",
+      "storage_not_media": "{storage} is set up as {usage} storage. Birdfy Local Archive can only save to network storage used for Media, because the gallery and the media browser only read files there. In Settings → System → Storage, select {storage} and change its usage to Media (if that can't be changed, remove it and add it again as Media), then choose it here.",
+      "move_in_progress": "Saved files are still being moved to this location. Wait until it's done, or stop the move first (Configure → Stop moving saved files).",
+      "delete_while_moving": "Saved files are still being moved for this. Wait until it's done, or stop the move first."
     },
     "abort": {
       "nothing_to_confirm": "There's nothing left to confirm. Open the settings again.",
       "media_deleted": "Deleted {deleted}.",
       "media_partly_deleted": "Deleted {deleted}. {problems}",
       "archive_not_loaded": "Birdfy Local Archive isn't running right now, so nothing was deleted. Try again once it has started.",
-      "media_not_deleted": "Nothing was deleted. {problems}"
+      "media_not_deleted": "Nothing was deleted. {problems}",
+      "move_stopped": "The move was stopped. Files already moved stay at the new location; the rest stay where they were.",
+      "settings_changed": "The settings were changed somewhere else meanwhile, so nothing was saved. Open Configure again to see them.",
+      "not_running": "Birdfy Local Archive isn't running right now. Try again once it has started.",
+      "move_finished": "The move had already finished, so there was nothing to stop."
     }
   },
   "issues": {

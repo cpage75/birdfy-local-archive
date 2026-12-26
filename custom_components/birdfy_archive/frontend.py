@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.loader import async_get_integration
 
 from .const import DOMAIN
+from .storage import MoveInProgress
 
 CARD_URL = f"/{DOMAIN}/cards.js"
 CARD_FILE = Path(__file__).parent / "frontend" / "cards.js"
@@ -28,6 +29,7 @@ async def async_setup_frontend(hass):
     add_extra_js_url(hass, f"{CARD_URL}?v={integration.version}")
     websocket_api.async_register_command(hass, ws_media_index)
     websocket_api.async_register_command(hass, ws_collection)
+    websocket_api.async_register_command(hass, ws_life_list)
     hass.data[key] = True
 
 
@@ -64,6 +66,21 @@ async def ws_media_index(hass, connection, message):
 
 
 @websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/life_list",
+    vol.Optional("camera", default=""): str,
+})
+@websocket_api.async_response
+async def ws_life_list(hass, connection, message):
+    """Every species in the saved visits, with visits and first and last sighting."""
+    entry = next(iter(hass.config_entries.async_entries(DOMAIN)), None)
+    archive = getattr(entry, "runtime_data", None) if entry and entry.state == ConfigEntryState.LOADED else None
+    if archive is None:
+        connection.send_error(message["id"], "not_found", "The Birdfy archive is unavailable")
+        return
+    connection.send_result(message["id"], await archive.async_life_list(message["camera"]))
+
+
+@websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/collection",
     vol.Required("kind"): vol.In(("photo", "video")),
     vol.Required("media_content_id"): str,
@@ -89,6 +106,9 @@ async def ws_collection(hass, connection, message):
         result = await archive.async_collection(
             message["kind"], message["media_content_id"], message["save"], message["confirm"]
         )
+    except MoveInProgress:
+        connection.send_error(message["id"], "move_in_progress", "Saved files are being moved to a new location")
+        return
     except ValueError:
         connection.send_error(message["id"], "invalid_format", "Not a file in the archive")
         return

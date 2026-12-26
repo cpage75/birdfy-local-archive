@@ -2,7 +2,8 @@
   "domain": "birdfy_archive",
   "name": "Birdfy Local Archive",
   "after_dependencies": [
-    "frontend"
+    "frontend",
+    "hassio"
   ],
   "codeowners": [
     "@cpage75"
@@ -17,5 +18,5 @@
   "issue_tracker": "https://github.com/cpage75/birdfy-local-archive/issues",
   "requirements": [],
   "single_config_entry": true,
-  "version": "1.12.1"
+  "version": "1.13.0"
 }

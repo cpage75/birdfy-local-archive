@@ -17,7 +17,7 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 - **Local photos and videos.** Save photos, videos or both once you turn them on. Each has its own retention period, storage limit and storage location, including a network share.
 - **Motion events (optional).** Also save the photos and videos of events where Birdfy saw motion but identified no bird. They appear in the gallery under **Motion** and never count toward visit statistics.
 - **Your Collection.** Save favourite photos and videos from the gallery to keep them forever. The time and space limits never delete them.
-- **Dashboard cards.** Latest visitor, monthly recap and a media gallery, all with visual editors. No YAML needed.
+- **Dashboard cards.** Latest visitor, monthly recap, a species life list and a media gallery, all with visual editors. No YAML needed.
 
 ## Requirements
 
@@ -55,7 +55,8 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 | Card | Shows |
 |---|---|
 | **Birdfy Latest Visitor** | The latest photo, species, visit time and feeder battery. Small, medium or large; tap for full size. |
-| **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity and a species breakdown, with new species highlighted. Choose today, yesterday, this week, this month, last month, all history, a past month or your Birdfy species collection. |
+| **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity, visits by time of day and a species breakdown, with new species highlighted. Choose today, yesterday, this week, this month, last month, all history, a past month or your Birdfy species collection. |
+| **Birdfy Life List** | Every species in your saved visits, with its visits and first and last sighting. Sort by newest species, in order seen (numbered from #1), recently seen, most visits or name. |
 | **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** in the species filter, and the card can hide them. Tap to view full size. Videos download completely before autoplay by default, with optional streaming. |
 
 <p>
@@ -68,7 +69,7 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 
 <sub>Screenshots use demo data, and the bird pictures are illustrations, not camera photos.</sub>
 
-With more than one camera on your Birdfy account, the recap and gallery cards show a camera picker, and the card editors let you choose a camera to show by default. With one camera, nothing changes.
+With more than one camera on your Birdfy account, the recap, life list and gallery cards show a camera picker, and the card editors let you choose a camera to show by default. With one camera, nothing changes.
 
 Each card has a visual editor. To add them in YAML instead:
 
@@ -84,6 +85,13 @@ rows: 8   # species to show; 0 shows all
 To keep the recap card small, set **Species to show** (next to Statistics layout in the editor). The card lists that many species, and a **Show all** link expands the rest in place. It applies to the species breakdown and the Birdfy species collection.
 
 ```yaml
+type: custom:birdfy-archive-life-list
+sort: newest        # newest, first (from #1), recent, count or name
+show_dates: true    # first and last sighting
+rows: 0             # species to show; 0 shows all
+```
+
+```yaml
 type: custom:birdfy-archive-media-card
 media_type: both
 thumbnail_size: medium
@@ -94,7 +102,7 @@ video_playback: buffered
 
 The gallery's **Video playback** setting defaults to downloading the complete video before playing, with progress displayed while it loads. This helps prevent interruptions on slower connections. Choose **Streaming** to start playback as media becomes available. Buffered playback supports videos up to 128 MiB to limit browser memory use. The viewer remembers volume and mute preferences while the card is open; browser autoplay restrictions may require muted playback or a tap on Play.
 
-The recap and gallery cards also accept `camera`, set to a camera ID from the archive sensor's `cameras` attribute. The visual editor fills this in for you.
+The recap, life list and gallery cards also accept `camera`, set to a camera ID from the archive sensor's `cameras` attribute. The visual editor fills this in for you.
 
 [dashboard-example.yaml](dashboard-example.yaml) is a complete Birds view, and [video-dashboard-example.yaml](video-dashboard-example.yaml) is a video-only gallery.
 
@@ -140,11 +148,11 @@ Open a photo or video in the gallery card and select **Save to Collection** to k
 
 ## Storing media on a network share
 
-On Home Assistant OS, add the share under **Settings → System → Storage → Add network storage** with the usage set to **Media**. It then appears as a choice in the photo and video storage settings. Home Assistant manages the share's credentials.
+On Home Assistant OS, add the share under **Settings → System → Storage → Add network storage** with the usage set to **Media**. It then appears as a choice in the photo and video storage settings. Home Assistant manages the share's credentials. Network storage set up as **Share** or **Backup** is listed too, marked as needing Media: the gallery and the media browser only read files under `/media`, so change its usage to Media (or remove it and add it again as Media) before choosing it.
 
 If the share disconnects, saving pauses for that media type and resumes when it reconnects. If it stays unavailable for more than a day, a warning appears in **Settings → Repairs**. Photos and videos are handled independently. When you choose a share, the settings suggest raising the limits, since the share's own free space is still watched. Saving to a share has not yet been tested on a real NAS.
 
-To move existing media to a new location, copy the `birdfy_archive` and/or `birdfy_archive_videos` folders to the new storage, keeping their folder structure, then change the storage setting. Keep the original copy until you have checked the gallery.
+When you change the storage location in **Configure** and photos or videos are already saved, the settings ask whether to **move them** or **leave them where they are**. A move runs in the background a little at a time: each file is copied, checked and only then deleted from the old location, your Collection moves too, and new downloads to the new location wait until it's done. A notification says when it's finished. A move survives restarts, waits while either location is unavailable, and stops (keeping every file) if the new location runs low on space. While it runs, Collection changes, **Delete saved media** and another location change for that archive wait; **Configure → Stop moving saved files** ends it early, leaving the moved files at the new location and the rest where they were. Two names for the same share are recognised, and nothing is moved between them. Files left behind stay where they are, but the gallery, the Collection and the limits only use the new location.
 
 ## Where data is kept
 
@@ -169,6 +177,7 @@ Include these in your backups. Home Assistant's backups include the media folder
 - **Downloads** are paced, newest first, with larger batches while an import is catching up. Once a space limit is full, only visits newer than the oldest saved file are downloaded, so nothing is downloaded just to be deleted; raising the limit fetches the others while Birdfy still serves them. Downloads stop when less than 2 GB of free space remains.
 - **Motion events.** With **Save motion events** on, events where Birdfy identified no bird are saved with their photos and videos, if photo or video saving is on, using the same retention and storage limits as visits. They are kept out of every visit, species and per-camera statistic; the archive sensor reports them separately as `motion_events`. Turning the setting on also reads the history import range once more to find past motion events; visits already saved are not duplicated. If Birdfy identifies a bird later, the event becomes a normal visit.
 - **Unfinished downloads.** Files are written under a temporary name and renamed once complete, so a restart or crash never leaves a broken photo or video. Anything a restart cut off is downloaded again in full, and the leftover temporary files are removed when Birdfy Local Archive starts.
+- **A history file that can't be read.** If `.storage/birdfy_archive.history` holds something unexpected (edited by hand, for example), the archive starts a new history and keeps a copy of the old file as `.storage/birdfy_archive.history.unreadable`, with a warning in the log, because Birdfy only keeps recent visits.
 - **Unavailable media.** Birdfy removes old media from its cloud over time, so older photos and videos can only be saved while Birdfy still serves them. When Birdfy refuses a visit's media five times in a row, the archive stops requesting it. Timeouts, rate limiting and storage problems are retried. A video larger than the whole video storage limit is skipped.
 - **Cameras** are identified by a short ID derived from the serial number, so serial numbers never appear in entity attributes or on the cards. Camera names come from ha-birdfy and are remembered while it is offline. The per-camera and month-by-month statistics are not written to the recorder database, to keep it small.
 - **History is permanent.** Each visit's date, time, species and camera are kept forever, separately from the media, so every statistic, including all time, stays complete after photos and videos are removed by retention or storage limits.

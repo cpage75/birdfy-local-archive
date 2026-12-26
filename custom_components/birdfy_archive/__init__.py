@@ -12,6 +12,7 @@ from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
+from .storage import MoveInProgress
 from .frontend import async_setup_frontend
 
 STORAGE_ISSUES = (
@@ -35,6 +36,10 @@ async def _collection_action(call):
         result = await archive.async_collection(
             kind, media_id, save, call.data.get("delete_if_past_limit", False)
         )
+    except MoveInProgress as err:
+        raise ServiceValidationError(
+            "Saved files are being moved to a new location; try again when it's done"
+        ) from err
     except ValueError as err:
         raise ServiceValidationError("Not a photo or video in the Birdfy archive") from err
     except FileNotFoundError as err:

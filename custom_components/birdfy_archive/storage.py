@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 
 ARCHIVE = Path("/media/birdfy_archive")
 VIDEO_ARCHIVE = Path("/media/birdfy_archive_videos")
@@ -300,14 +301,17 @@ def _leftovers(root):
     photos = "|".join(re.escape(extension[1:]) for extension in sorted(PHOTO_EXTENSIONS))
     unfinished = re.compile(rf"[a-f0-9]{{16}}(?:\.(?:{photos})\.tmp|\.part)")
     found = []
-    for path in root.glob("*/*/*"):
-        parts = path.relative_to(root).parts
-        if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", parts[0])
-                and re.fullmatch(r"\d{6}_[A-Za-z0-9_-]+_[a-f0-9]{12}", parts[1])
-                and unfinished.fullmatch(parts[2])):
-            continue
-        if _plain_file(path):
-            found.append(path)
+    collection = root / COLLECTION
+    bases = [root] + ([collection] if collection.is_dir() and not collection.is_symlink() else [])
+    for base in bases:
+        for path in base.glob("*/*/*"):
+            parts = path.relative_to(base).parts
+            if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", parts[0])
+                    and re.fullmatch(r"\d{6}_[A-Za-z0-9_-]+_[a-f0-9]{12}", parts[1])
+                    and unfinished.fullmatch(parts[2])):
+                continue
+            if _plain_file(path):
+                found.append(path)
     return found
 
 
@@ -330,5 +334,230 @@ def _remove_leftovers(root):
             continue
         count += 1
         size += length
-        _tidy(path.parent, root)
+        _tidy(path.parent, root / COLLECTION if COLLECTION in path.relative_to(root).parts[:1] else root)
     return count, size, skipped
+
+
+class NoRoom(OSError):
+    """The new location is too full to take the next file."""
+
+
+class SameStorage(ValueError):
+    """Two archive locations that are really one storage (two mounts of one share, say)."""
+
+
+class MoveInProgress(Exception):
+    """Saved files are being moved to this archive's new location."""
+
+
+def _archive_roots_ok(source, dest):
+    """Both are archive folders of one kind under /media, distinct and not nested."""
+    names = {ARCHIVE.name, VIDEO_ARCHIVE.name}
+
+    def placed(root):
+        return (root.is_absolute() and ".." not in root.parts and root.name in names
+                and (root.parent == ARCHIVE.parent or root.parent.parent == ARCHIVE.parent))
+
+    return (placed(source) and placed(dest) and dest.name == source.name and source != dest
+            and source not in dest.parents and dest not in source.parents)
+
+
+def _same_storage(source, dest):
+    """True when two archive locations are the same folder underneath.
+
+    Two mounts of one share have different device numbers, so a probe file is written
+    at one and looked for at the other.
+    """
+    for one, other in ((source.parent, dest.parent), (source, dest)):
+        if one.exists() and other.exists() and os.path.samefile(one, other):
+            return True
+    # Raises OSError if the probe can't be written: then it can't be told, and nothing moves.
+    probe = dest.parent / f".birdfy_archive_probe_{os.getpid()}_{time.time_ns()}"
+    probe.write_bytes(b"")
+    try:
+        return (source.parent / probe.name).exists()
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def _move_size(source, extensions):
+    """Files and bytes a move would take from source: the archive and its Collection."""
+    if source.parent == ARCHIVE.parent and not source.parent.exists():
+        return 0, 0
+    _require_storage(source)
+    if not source.is_dir():
+        return 0, 0
+    found = _sizes(source, _archive_files(source, extensions) + _collection_files(source, extensions))
+    return len(found), sum(size for _, size in found)
+
+
+def _move_list(source, dest, extensions):
+    """The files to move, relative to source; raises SameStorage, ValueError or OSError."""
+    if not _archive_roots_ok(source, dest):
+        raise ValueError("Not two archive locations")
+    _require_storage(source)
+    _require_storage(dest)
+    if _same_storage(source, dest):
+        raise SameStorage("Both locations are the same storage")
+    if not source.is_dir():
+        return []
+    files = _archive_files(source, extensions) + _collection_files(source, extensions)
+    return [path.relative_to(source) for path in files]
+
+
+def _move_places(source, dest, relative):
+    """The file, where it goes, and where its twin would be (in or out of the Collection)."""
+    collected = relative.parts[0] == COLLECTION
+    plain = Path(*relative.parts[1:]) if collected else relative
+    other = dest / plain if collected else dest / COLLECTION / plain
+    return source / relative, dest / relative, other, collected
+
+
+def _linked(dest, target):
+    """A link anywhere between the archive folder and target."""
+    folder = target
+    while folder != dest and dest in folder.parents:
+        if folder.is_symlink():
+            return True
+        folder = folder.parent
+    return dest.is_symlink()
+
+
+def _copy_synced(path, temporary):
+    """Copy a file and make sure it's on disk; leaves nothing behind if it fails."""
+    try:
+        with open(path, "rb") as source, open(temporary, "wb") as target:
+            shutil.copyfileobj(source, target, 1024 * 1024)
+            target.flush()
+            os.fsync(target.fileno())
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _stage_move(source, dest, relative, reserve):
+    """Copy one file to a temporary name at the new location, without the file lock.
+
+    Returns (temporary or None, size, conflict). None when there's nothing to copy:
+    the file is gone, or something is already at its place (decided in _finish_move).
+    conflict is True when the file can't be moved at all (a link on the way, say), so
+    _finish_move isn't needed.
+    """
+    _require_storage(source)
+    _require_storage(dest)
+    path, target, other, _ = _move_places(source, dest, relative)
+    if not _plain_file(path) or _linked(source, path.parent):
+        if path.exists() or path.is_symlink():
+            return None, 0, True
+        _require_storage(source)
+        return None, 0, False  # gone
+    length = path.stat().st_size
+    if target.exists() or target.is_symlink() or other.exists() or other.is_symlink():
+        return None, length, False
+    if shutil.disk_usage(dest.parent).free < reserve + length:
+        raise NoRoom("Not enough free space at the new location")
+    if _linked(dest, target.parent):
+        return None, length, True
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if _linked(dest, target.parent):
+        return None, length, True
+    # The same temporary names as downloads, so leftovers are tidied the same way.
+    video = source.name == VIDEO_ARCHIVE.name
+    temporary = target.with_name(target.stem + ".part") if video else target.with_name(target.name + ".tmp")
+    if temporary.is_symlink() or (temporary.exists() and not _plain_file(temporary)):
+        return None, length, True
+    _copy_synced(path, temporary)
+    _require_storage(dest)
+    if temporary.stat().st_size != length:
+        temporary.unlink(missing_ok=True)
+        raise OSError("A copied file came out the wrong size")
+    return temporary, length, False
+
+
+def _finish_move(source, dest, relative, temporary, length):
+    """Under the file lock: put a copied file in place, then delete the original.
+
+    Returns ("moved", bytes copied), ("conflict", 0), ("skipped", 0) when the file is
+    gone, or ("retry", 0) when it should be tried again at the next scan. A twin already
+    at the new location with the same size just lets the original go; a different
+    one is left alone with the original (a conflict).
+    """
+    _require_storage(source)
+    _require_storage(dest)
+    path, target, other, collected = _move_places(source, dest, relative)
+
+    def discard():
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+    def let_go():
+        path.unlink()
+        _tidy(path.parent, source / COLLECTION if collected else source)
+
+    if not _plain_file(path) or _linked(source, path.parent):
+        discard()
+        return ("conflict", 0) if path.exists() or path.is_symlink() else ("skipped", 0)
+    for twin in (target, other):
+        if twin.exists() or twin.is_symlink():
+            discard()
+            if _linked(dest, twin) or not _plain_file(twin) or twin.stat().st_size != length:
+                return "conflict", 0
+            if twin is other and collected:
+                # Saved to the Collection at the old place: keep it in the Collection here.
+                if _linked(dest, target.parent):
+                    return "conflict", 0
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if _linked(dest, target.parent):
+                    return "conflict", 0
+                os.replace(other, target)
+                _tidy(other.parent, dest)
+            let_go()
+            return "moved", 0
+    if temporary is None:
+        return "retry", 0  # its place was taken while copying, then freed: next time
+    if _linked(dest, target.parent):
+        discard()
+        return "conflict", 0
+    os.replace(temporary, target)
+    _sync_folder(target.parent)
+    let_go()
+    return "moved", length
+
+
+def _sync_folder(folder):
+    """Make a rename in folder last; some network storage can't, which is fine."""
+    try:
+        handle = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(handle)
+    except OSError:
+        pass
+    finally:
+        os.close(handle)
+
+
+def _combined_preview(roots, extensions, cutoff, limit):
+    """What new limits would delete once the files of several locations are together."""
+    sized = {}
+    for root in roots:
+        if root.parent == ARCHIVE.parent and not root.parent.exists():
+            continue
+        _require_storage(root)
+        if not root.is_dir():
+            continue
+        for path, length in _sizes(root, _archive_files(root, extensions)):
+            sized.setdefault(str(path.relative_to(root)), (path, length))
+    expired, retained = [], []
+    for relative in sorted(sized):
+        path, length = sized[relative]
+        (expired if cutoff and path.parent.parent.name < cutoff else retained).append(length)
+    total = sum(retained)
+    over = []
+    for length in retained:
+        if not limit or total <= limit:
+            break
+        over.append(length)
+        total -= length
+    return len(expired) + len(over), sum(expired) + sum(over)

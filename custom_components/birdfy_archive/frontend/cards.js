@@ -13,6 +13,17 @@ function archiveEntity(hass) {
 function photoEntity(hass) {
   return Object.keys(hass?.states || {}).find(id => /^image\..+_last_visit_photo$/.test(id)) || "";
 }
+// "Species to show": the first so many (0: all), and a button to show the rest or fewer.
+function limitList(items, rows, expanded) {
+  const shown = Math.max(0, Math.floor(Number(rows) || 0));
+  if (!shown || items.length <= shown) return {shown: items, more: ""};
+  return {
+    shown: expanded ? items : items.slice(0, shown),
+    more: '<button class="more" type="button" aria-expanded="' + (expanded ? "true" : "false") + '">' +
+      (expanded ? "Show fewer" : "Show all " + number(items.length)) + "</button>",
+  };
+}
+const hourLabel = hour => new Date(2000, 0, 1, hour).toLocaleTimeString(undefined, {hour: "numeric"});
 function node(tag, className, content) {
   const element = document.createElement(tag);
   if (className) element.className = className;
@@ -34,7 +45,7 @@ const baseStyle = [
 
 class BirdfyArchiveRecap extends HTMLElement {
   static getConfigElement() { const editor=document.createElement("birdfy-archive-card-editor");editor.kind="recap";return editor; }
-  static getStubConfig(hass) { return {entity:archiveEntity(hass),title:"Bird visits",period:"current_month",stats_layout:"2x2",rows:0,show_today:true,show_species:true,show_new_species:true}; }
+  static getStubConfig(hass) { return {entity:archiveEntity(hass),title:"Bird visits",period:"current_month",stats_layout:"2x2",rows:0,show_today:true,show_hours:true,show_species:true,show_new_species:true}; }
   constructor(){super();this.attachShadow({mode:"open"});}
   setConfig(config){this.config={...BirdfyArchiveRecap.getStubConfig(this._hass),...config};this.period=this.config.period;this.camera=this.config.camera||"";this._expanded=false;this._lastState=null;this.render();}
   set hass(hass){this._hass=hass;const state=hass.states[this.config?.entity];if(state!==this._lastState){this._lastState=state;this.render();}}
@@ -69,19 +80,25 @@ class BirdfyArchiveRecap extends HTMLElement {
     const cameraPicker=cameraList.length>1&&!cloudPeriod?'<select class="camera" aria-label="Camera"><option value="">All cameras</option>'+cameraList.map(([id,camera])=>'<option value="'+escapeHtml(id)+'">'+escapeHtml(camera.name)+'</option>').join("")+'</select>':"";
     const metric=(icon,value,label)=>'<div class="metric"><ha-icon icon="'+icon+'"></ha-icon><strong>'+number(value)+'</strong><span>'+label+'</span></div>';
     // "Species to show": the first so many (0: all), and a link to show the rest or fewer.
-    const shownRows=Math.max(0,Math.floor(Number(this.config.rows)||0));
-    const limit=items=>!shownRows||items.length<=shownRows?{shown:items,more:""}:{shown:this._expanded?items:items.slice(0,shownRows),
-      more:'<button class="more" type="button" aria-expanded="'+(this._expanded?"true":"false")+'">'+(this._expanded?"Show fewer":"Show all "+number(items.length))+'</button>'};
+    const limit=items=>limitList(items,this.config.rows,this._expanded);
     const cloudLimited=limit((attrs?.cloud_species||[]).slice().sort((a,b)=>String(a.species).localeCompare(String(b.species))));
     const speciesLimited=limit(species);
     const cloudList=cloudLimited.shown.map(item=>{const date=item.first_seen?new Date(Number(item.first_seen)||item.first_seen).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"}):"";return '<div class="cloud-row"><strong>'+escapeHtml(item.species)+'</strong><span class="muted">'+escapeHtml(date)+'</span></div>';}).join("");
+    // Visits by local hour, with the busiest hour named.
+    const hours=Array.isArray(current?.hours)&&current.hours.length===24?current.hours.map(value=>Math.max(0,Number(value)||0)):null;
+    const hourTop=hours?Math.max(...hours):0;
+    const hoursChart=this.config.show_hours!==false&&!cloudPeriod&&hourTop>0?'<div class="hours"><div class="hours-head"><h3>Time of day</h3><span class="muted">Busiest around '+escapeHtml(hourLabel(hours.indexOf(Math.max(...hours))))+'</span></div><div class="hour-bars">'+
+      hours.map((count,hour)=>'<div class="'+(count?"":"zero")+'" style="height:'+(count?Math.max(4,count/hourTop*100):2)+'%" title="'+escapeHtml(hourLabel(hour)+": "+number(count))+'"></div>').join("")+
+      '</div><div class="hour-labels">'+[0,6,12,18].map(hour=>'<span>'+escapeHtml(hourLabel(hour))+'</span>').join("")+'</div></div>':"";
     const bars=speciesLimited.shown.map(([name,count])=>'<div class="species-row"><div class="species-label"><span>'+escapeHtml(name)+(freshSet.has(name)?'<span class="chip">New</span>':'')+'</span><strong>'+number(count)+'</strong></div><div class="track"><div class="fill" style="width:'+Math.max(2,count/max*100)+'%"></div></div></div>').join("");
     this.shadowRoot.innerHTML='<style>'+baseStyle+
+      '.hours{margin-top:16px}.hours-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}.hours-head h3{margin:0}.hour-bars{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:2px;align-items:end;height:56px;margin-top:8px}.hour-bars div{background:var(--primary-color);border-radius:2px 2px 0 0;min-height:1px}.hour-bars div.zero{background:var(--divider-color)}.hour-labels{display:grid;grid-template-columns:repeat(4,1fr);margin-top:4px;font-size:11px;color:var(--secondary-text-color)}'+
       '.metrics{display:grid;grid-template-columns:repeat('+columns+',minmax(0,1fr));gap:8px}.metric{display:grid;min-width:0;overflow-wrap:anywhere;gap:6px;padding:10px 8px;border:1px solid var(--divider-color);border-radius:13px;background:color-mix(in srgb,var(--primary-color) 7%,transparent)}.metric ha-icon{color:var(--primary-color)}.metric strong{font-size:30px;font-weight:680;line-height:1}.metric span{font-size:12px;color:var(--secondary-text-color)}.cloud-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--divider-color);font-size:14px}.species{margin-top:18px;display:grid;gap:9px}.species-label{display:flex;justify-content:space-between;gap:12px;font-size:13px}.track{height:7px;background:var(--divider-color);border-radius:10px;overflow:hidden}.fill{height:100%;background:linear-gradient(90deg,var(--primary-color),#78b9a0);border-radius:10px}.today{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0 0;padding:10px 12px;border-radius:10px;background:var(--secondary-background-color);font-size:13px}.footer{display:flex;gap:10px;justify-content:space-between;flex-wrap:wrap;margin-top:16px}.status{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--secondary-text-color)}.dot{width:8px;height:8px;border-radius:50%;background:var(--success-color,#69b48b)}.dot.off{background:var(--warning-color,#e5b564)}.pickers{display:flex;gap:8px;flex-wrap:wrap}.new{display:flex;gap:10px;align-items:center;margin:14px 0 0;padding:10px 12px;border-radius:10px;font-size:13px;background:color-mix(in srgb,#f4b740 14%,transparent);border:1px solid color-mix(in srgb,#f4b740 45%,transparent)}.new ha-icon{color:#f4b740;flex:none}.new div{display:grid;gap:2px}.chip{display:inline-block;margin-left:7px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:650;line-height:1.5;background:#f4b740;color:#1b1b1b;vertical-align:1px}.new-count{color:#f4b740}</style>'+
       '<ha-card><div class="header"><div><h2>'+escapeHtml(this.config.title || "Bird visits")+'</h2><div class="muted">'+escapeHtml(subtitle)+'</div></div><div class="pickers">'+cameraPicker+'<select class="period" aria-label="Recap period"><option value="today">Today</option><option value="yesterday">Yesterday</option><option value="this_week">This week</option><option value="current_month">This month</option><option value="previous_month">Last month</option><option value="all_time">All archived history</option><option value="cloud_species">Birdfy species collection</option></select></div></div>'+
       (cloudPeriod?'<div class="metrics">'+metric("mdi:feather",attrs?.cloud_species_count,"Species recorded")+'</div><div class="species"><h3>Species first seen</h3>'+(cloudList?cloudList+cloudLimited.more:'<div class="muted">Waiting for Birdfy species history.</div>')+'</div>':current? '<div class="metrics">'+metric("mdi:bird",current.visits,"Visits")+metric("mdi:feather",current.species_count,"Species")+metric("mdi:calendar-check",current.days_with_visits,"Active days")+metric("mdi:image-multiple",current.photos_saved,"Photos")+'</div>'+
       (fresh.length?'<div class="new"><ha-icon icon="mdi:star-shooting"></ha-icon><div><strong>'+(fresh.length===1?"New species":fresh.length+" new species")+'</strong><span>'+escapeHtml(fresh.join(", "))+'</span></div></div>':'')+
       (this.config.show_today!==false && today && this.period!=="today"?'<div class="today"><ha-icon icon="mdi:calendar-today"></ha-icon><strong>Today</strong> · '+number(today.visits)+' visits · '+number(today.species_count)+' species'+(todayNew?' · <strong class="new-count">'+number(todayNew)+' new</strong>':'')+'</div>':'')+
+      hoursChart+
       (this.config.show_species!==false?'<div class="species"><h3>Species breakdown</h3>'+(bars?bars+speciesLimited.more:'<div class="muted">No identified species in this period.</div>')+'</div>':'')+
       '<div class="footer"><span class="muted">'+(source.earliest_saved_visit?"History since "+escapeHtml(dateLabel(source.earliest_saved_visit)):"Waiting for visits")+(attrs.cloud_species_count!=null?" · Birdfy account: "+number(attrs.cloud_species_count)+" species":"")+'</span><span class="status"><i class="dot '+(attrs.source_connected?"":"off")+'"></i>'+ (attrs.source_connected?"Connected":"Waiting for Birdfy")+'</span></div>':'<div class="empty">Waiting for the bird archive.</div>')+'</ha-card>';
     const select=this.shadowRoot.querySelector("select.period");
@@ -366,7 +383,7 @@ class BirdfyArchiveMediaCard extends HTMLElement {
     }catch(error){
       if(!still())return;
       button.hidden=false;button.disabled=false;
-      status.textContent={storage_unavailable:"The archive storage is unavailable. Nothing changed.",unauthorized:"Only an administrator can delete saved media. Nothing changed.",already_exists:"A file with that name is already there. Nothing changed.",not_found:"That file is no longer there."}[error?.code]||"That didn't work. Nothing changed.";
+      status.textContent={storage_unavailable:"The archive storage is unavailable. Nothing changed.",unauthorized:"Only an administrator can delete saved media. Nothing changed.",already_exists:"A file with that name is already there. Nothing changed.",move_in_progress:"Saved files are being moved to a new location. Try again when it’s done.",not_found:"That file is no longer there."}[error?.code]||"That didn't work. Nothing changed.";
     }
   }
   async open(index){
@@ -445,6 +462,95 @@ class BirdfyLatestVisitor extends HTMLElement {
   }
 }
 
+const LIFE_SORTS=[["newest","Newest species"],["first","In order seen"],["recent","Recently seen"],["count","Most visits"],["name","Name"]];
+
+class BirdfyArchiveLifeList extends HTMLElement {
+  static getConfigElement(){const editor=document.createElement("birdfy-archive-card-editor");editor.kind="life";return editor;}
+  static getStubConfig(hass){return {entity:archiveEntity(hass),title:"Species life list",sort:"newest",rows:0,show_dates:true};}
+  constructor(){super();this.attachShadow({mode:"open"});this._serial=0;}
+  setConfig(config){
+    const previous=this.config;
+    this.config={...BirdfyArchiveLifeList.getStubConfig(this._hass),...config};
+    this.sort=LIFE_SORTS.some(([value])=>value===this.config.sort)?this.config.sort:"newest";
+    this._expanded=false;
+    if(!previous||previous.entity!==this.config.entity||(previous.camera||"")!==(this.config.camera||"")){
+      // Another archive or camera: forget the list shown, and ask again.
+      this.camera=this.config.camera||"";this._result=null;this._error=false;this._key=null;this._retryAt=0;
+    }
+    this.render();this.fetch();
+  }
+  set hass(hass){
+    this._hass=hass;
+    const attrs=hass.states[this.config?.entity]?.attributes;
+    const cameras=JSON.stringify(attrs?.cameras&&Object.entries(attrs.cameras).map(([id,camera])=>[id,camera.name]));
+    if(cameras!==this._cameras){this._cameras=cameras;this.render();}
+    this.fetch();
+  }
+  // The camera to show: the one picked, if it's still there and there's more than one.
+  effectiveCamera(){
+    const cameras=this._hass?.states[this.config.entity]?.attributes?.cameras;
+    if(!cameras)return this.camera;
+    return Object.keys(cameras).length>1&&cameras[this.camera]?this.camera:"";
+  }
+  getCardSize(){return 6;}
+  getGridOptions(){return {columns:12,rows:"auto",min_columns:4};}
+  // Asks again only when the camera or the archive's figures change.
+  fetch(){
+    if(!this._hass||!this.config)return;
+    const attrs=this._hass.states[this.config.entity]?.attributes;
+    const camera=this.effectiveCamera();
+    // A later identification changes the species counts, not the number of visits.
+    const key=JSON.stringify([camera,attrs?.total_visits,attrs?.all_time?.species,attrs?.source_connected]);
+    if(key===this._key||(this._retryAt&&Date.now()<this._retryAt&&key===this._failedKey))return;
+    this._key=key;
+    const serial=++this._serial;
+    this._hass.callWS({type:"birdfy_archive/life_list",camera}).then(result=>{
+      if(serial!==this._serial)return;this._result=result;this._error=false;this._retryAt=0;this.render();
+    },()=>{
+      if(serial!==this._serial)return;
+      // Try again on a later update, at most every 30 seconds.
+      this._error=true;this._result=null;this._key=null;this._failedKey=key;this._retryAt=Date.now()+30000;this.render();
+    });
+  }
+  render(){
+    if(!this.config)return;
+    const attrs=this._hass?.states[this.config.entity]?.attributes;
+    const cameraList=Object.entries(attrs?.cameras||{}).sort((a,b)=>String(a[1].name).localeCompare(String(b[1].name)));
+    const shownCamera=this.effectiveCamera();
+    const cameraName=shownCamera&&cameraList.length>1?attrs.cameras[shownCamera]?.name:"";
+    const entries=(this._result?.species||[]).map((entry,index)=>({...entry,number:index+1,last:Date.parse(entry.last_seen)}));
+    const order={newest:(a,b)=>b.number-a.number,first:(a,b)=>a.number-b.number,recent:(a,b)=>b.last-a.last||a.number-b.number,
+      count:(a,b)=>b.visits-a.visits||a.number-b.number,name:(a,b)=>String(a.species).localeCompare(String(b.species))}[this.sort];
+    entries.sort(order);
+    const limited=limitList(entries,this.config.rows,this._expanded);
+    const numbered=this.sort==="first";
+    const day=iso=>new Date(iso).toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"});
+    const rows=limited.shown.map(entry=>'<div class="row">'+(numbered?'<span class="number">'+number(entry.number)+'</span>':'')+
+      '<div class="main"><div class="name">'+escapeHtml(entry.species)+'</div>'+
+      (this.config.show_dates!==false?'<div class="muted">First seen '+escapeHtml(day(entry.first_seen))+' · Last seen '+escapeHtml(day(entry.last_seen))+'</div>':'')+
+      '</div><span class="visits">'+(entry.visits===1?"1 visit":number(entry.visits)+" visits")+'</span></div>').join("");
+    const count=entries.length;
+    const subtitle=this._result?(count===1?"1 species":number(count)+" species")+(cameraName?" · "+cameraName:""):"";
+    const cameraPicker=cameraList.length>1?'<select class="camera" aria-label="Camera"><option value="">All cameras</option>'+cameraList.map(([id,camera])=>'<option value="'+escapeHtml(id)+'">'+escapeHtml(camera.name)+'</option>').join("")+'</select>':"";
+    const body=this._result?(rows?'<div class="list">'+rows+'</div>'+limited.more:'<div class="empty">No species recorded yet.</div>')+
+      (this._result.earliest_saved_visit?'<div class="footer muted">History since '+escapeHtml(dateLabel(this._result.earliest_saved_visit))+'</div>':''):
+      '<div class="empty">'+(this._error?"Couldn’t load the life list.":"Loading…")+'</div>';
+    this.shadowRoot.innerHTML='<style>'+baseStyle+
+      '.pickers{display:flex;gap:8px;flex-wrap:wrap}.row{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid var(--divider-color)}.row:last-child{border-bottom:0}.row .muted{font-size:12px}'+
+      '.number{flex:none;min-width:28px;height:28px;padding:0 4px;box-sizing:border-box;border-radius:14px;display:grid;place-items:center;font-size:12px;font-weight:600;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,transparent)}'+
+      '.main{flex:1;min-width:0}.name{font-size:14px;font-weight:500;overflow-wrap:anywhere}.visits{flex:none;font-size:13px;color:var(--secondary-text-color)}.footer{margin-top:12px}</style>'+
+      '<ha-card><div class="header"><div><h2>'+escapeHtml(this.config.title||"Species life list")+'</h2><div class="muted">'+escapeHtml(subtitle)+'</div></div><div class="pickers">'+cameraPicker+
+      '<select class="sort" aria-label="Sort">'+LIFE_SORTS.map(([value,label])=>'<option value="'+value+'">'+label+'</option>').join("")+'</select></div></div>'+body+'</ha-card>';
+    const sort=this.shadowRoot.querySelector("select.sort");
+    sort.value=this.sort;
+    sort.onchange=()=>{this.sort=sort.value;this._expanded=false;this.render();};
+    const camera=this.shadowRoot.querySelector("select.camera");
+    if(camera){camera.value=shownCamera;camera.onchange=()=>{this.camera=camera.value;this._expanded=false;this._result=null;this._error=false;this._retryAt=0;this.fetch();this.render();};}
+    const more=this.shadowRoot.querySelector("button.more");
+    if(more)more.onclick=()=>{this._expanded=!this._expanded;this.render();this.shadowRoot.querySelector("button.more")?.focus();};
+  }
+}
+
 class BirdfyArchiveCardEditor extends HTMLElement {
   constructor(){super();this.attachShadow({mode:"open"});}
   setConfig(config){this.config={...config};this.render();}
@@ -453,7 +559,7 @@ class BirdfyArchiveCardEditor extends HTMLElement {
     if(!this.config)return;
     const type=this.kind||"gallery";
     const isLatest=type==="latest";
-    const defaults=isLatest?BirdfyLatestVisitor.getStubConfig(this._hass):type==="recap"?BirdfyArchiveRecap.getStubConfig(this._hass):BirdfyArchiveMediaCard.getStubConfig(this._hass);
+    const defaults=isLatest?BirdfyLatestVisitor.getStubConfig(this._hass):type==="recap"?BirdfyArchiveRecap.getStubConfig(this._hass):type==="life"?BirdfyArchiveLifeList.getStubConfig(this._hass):BirdfyArchiveMediaCard.getStubConfig(this._hass);
     const values={...defaults,...this.config};
     if(type==="gallery"&&this.config.rows_per_page===undefined)values.rows_per_page=Math.max(1,Math.min(8,Math.round((Number(this.config.page_size)||12)/6)));
     const choices=Object.keys(this._hass?.states||{}).filter(id=>isLatest?id.startsWith("image."):!!this._hass.states[id].attributes?.current_month);
@@ -464,7 +570,8 @@ class BirdfyArchiveCardEditor extends HTMLElement {
     const cameraField=!isLatest&&cameraChoices.length>1?select("camera","Camera",[["","All cameras"],...cameraChoices]):"";
     const checkbox=(name,label)=>'<label class="check"><input type="checkbox" name="'+name+'">'+label+'</label>';
     this.shadowRoot.innerHTML='<style>:host{display:block}form{display:grid;gap:14px;padding:8px 0}label{display:grid;gap:6px;font-size:14px;color:var(--primary-text-color)}input,select{font:inherit;color:var(--primary-text-color);background:var(--secondary-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:10px;box-sizing:border-box;width:100%}.check{display:flex;align-items:center;gap:10px}.check input{width:20px;height:20px;accent-color:var(--primary-color)}.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;align-items:start}.pair label{min-width:0}.hint{font-size:12px;color:var(--secondary-text-color)}</style><form><label>Card title<input name="title" type="text"></label><label>'+ (isLatest?"Feeder photo":"Archive")+'<select name="entity">'+options+'</select></label>'+
-      cameraField+(isLatest?select("image_size","Card size",[["small","Small"],["medium","Medium"],["large","Large"]])+checkbox("show_battery","Show feeder battery"):type==="recap"?'<div class="pair">'+select("stats_layout","Statistics layout",[["1x4","1 column × 4 rows"],["2x2","2 columns × 2 rows"],["4x1","4 columns × 1 row"]])+'<label>Species to show<input name="rows" type="number" min="0" max="100" step="1" inputmode="numeric"><span class="hint">0 shows all</span></label></div>'+select("period","Default recap period",[["today","Today"],["yesterday","Yesterday"],["this_week","This week"],["current_month","This month"],["previous_month","Last month"],["all_time","All archived history"],["cloud_species","Birdfy species collection"]])+checkbox("show_today","Show today’s visits")+checkbox("show_species","Show species chart")+checkbox("show_new_species","Highlight new species"):
+      cameraField+(isLatest?select("image_size","Card size",[["small","Small"],["medium","Medium"],["large","Large"]])+checkbox("show_battery","Show feeder battery"):type==="recap"?'<div class="pair">'+select("stats_layout","Statistics layout",[["1x4","1 column × 4 rows"],["2x2","2 columns × 2 rows"],["4x1","4 columns × 1 row"]])+'<label>Species to show<input name="rows" type="number" min="0" max="100" step="1" inputmode="numeric"><span class="hint">0 shows all</span></label></div>'+select("period","Default recap period",[["today","Today"],["yesterday","Yesterday"],["this_week","This week"],["current_month","This month"],["previous_month","Last month"],["all_time","All archived history"],["cloud_species","Birdfy species collection"]])+checkbox("show_today","Show today’s visits")+checkbox("show_hours","Show visits by time of day")+checkbox("show_species","Show species chart")+checkbox("show_new_species","Highlight new species"):type==="life"?
+      '<div class="pair">'+select("sort","Sort order",LIFE_SORTS)+'<label>Species to show<input name="rows" type="number" min="0" max="100" step="1" inputmode="numeric"><span class="hint">0 shows all</span></label></div>'+checkbox("show_dates","Show first and last sightings"):
       select("media_type","Show",[["both","Photos and videos"],["photo","Photos only"],["video","Videos only"]])+select("video_playback","Video playback",[["buffered","Download fully before playing (recommended for slow connections)"],["streaming","Streaming (start playing immediately)"]])+select("thumbnail_size","Thumbnail size",[["small","Small"],["medium","Medium"],["large","Large"]])+select("rows_per_page","Rows per page",[[1,"1 row"],[2,"2 rows"],[3,"3 rows"],[4,"4 rows"],[6,"6 rows"],[8,"8 rows"]])+checkbox("collection_only","Show only my Collection")+checkbox("show_species_filter","Show species filter")+checkbox("show_motion","Show motion events")+checkbox("show_storage","Show storage usage"))+'</form>';
     for(const input of this.shadowRoot.querySelectorAll("input,select")){
       if(input.type==="checkbox")input.checked=input.name==="collection_only"?values[input.name]===true:values[input.name]!==false;
@@ -482,6 +589,7 @@ class BirdfyArchiveCardEditor extends HTMLElement {
 
 const cards=[
   ["birdfy-archive-recap",BirdfyArchiveRecap,"Birdfy Monthly Recap","Visit totals, today’s activity and an interactive species breakdown."],
+  ["birdfy-archive-life-list",BirdfyArchiveLifeList,"Birdfy Life List","Every species seen, with its visits and first and last sighting."],
   ["birdfy-archive-media-card",BirdfyArchiveMediaCard,"Birdfy Media Gallery","Browse archived photos and videos by date and species."],
   ["birdfy-archive-latest",BirdfyLatestVisitor,"Birdfy Latest Visitor","Latest feeder photo, species, visit time and battery."],
 ];
