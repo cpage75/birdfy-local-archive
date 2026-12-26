@@ -76,10 +76,29 @@ def _dropdown(values, label, current):
     )
 
 
-def _mount_selector(mounts, current):
-    options = [{"value": LOCAL_STORAGE, "label": "Home Assistant (local storage)"}]
+def _free_label(free):
+    """" · 1.2 TB free" for a storage choice, or "" when its free space can't be read."""
+    if free is None:
+        return ""
+    if free >= 1000 * GIB:
+        return f" · {free / 1024**4:.1f} TB free"
+    return f" · {free / GIB:.0f} GB free" if free >= 10 * GIB else f" · {free / GIB:.1f} GB free"
+
+
+def _free_by_mount(kind, mounts):
+    """Free space at each storage that can be chosen, "" for Home Assistant's own."""
+    names = [""] + [name for name, usage in mounts.items() if usage == "media"]
+    return {name: _free_space(_root(kind, name)) for name in names}
+
+
+def _mount_selector(mounts, current, free=None):
+    free = free or {}
+    options = [{"value": LOCAL_STORAGE, "label": "Home Assistant (local storage)" + _free_label(free.get(""))}]
     for name, usage in sorted(mounts.items(), key=lambda item: (item[1] != "media", item[0].lower())):
-        label = name if usage == "media" else f"{name} (set up as {USAGE_LABELS.get(usage, usage)}: needs Media)"
+        if usage == "media":
+            label = name + _free_label(free.get(name))
+        else:
+            label = f"{name} (set up as {USAGE_LABELS.get(usage, usage)}: needs Media)"
         options.append({"value": name, "label": label})
     if current and current not in mounts:
         options.append({"value": current, "label": f"{current} (currently disconnected)"})
@@ -88,7 +107,7 @@ def _mount_selector(mounts, current):
     )
 
 
-def _schema(settings, kind, mounts):
+def _schema(settings, kind, mounts, free=None):
     days = settings[f"{kind}_retention_days"]
     size = settings[f"{kind}_storage_limit_gib"]
     mount = settings[f"{kind}_media_mount"]
@@ -99,7 +118,7 @@ def _schema(settings, kind, mounts):
     if kind == "video":
         fields[vol.Required("save_videos", default=settings["save_videos"])] = selector.BooleanSelector()
     fields.update({
-        vol.Required(f"{kind}_media_mount", default=mount or LOCAL_STORAGE): _mount_selector(mounts, mount),
+        vol.Required(f"{kind}_media_mount", default=mount or LOCAL_STORAGE): _mount_selector(mounts, mount, free),
         vol.Required(f"{kind}_retention_days", default=f"{days:g}"): _dropdown(
             DAY_PRESETS, lambda value: "Keep forever" if value == 0 else f"{value} days", days
         ),
@@ -416,7 +435,9 @@ class _StorageSteps:
             space += "\n\n" + note
         return self.async_show_form(
             step_id=step,
-            data_schema=_schema(settings, kind, mounts),
+            data_schema=_schema(
+                settings, kind, mounts, await self.hass.async_add_executor_job(_free_by_mount, kind, mounts)
+            ),
             errors=errors,
             description_placeholders={"storage": "", "usage": "", **(placeholders or {}), "space": space},
         )
