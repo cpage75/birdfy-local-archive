@@ -39,8 +39,12 @@ def is_bird(event):
     return event.is_bird or flagged
 
 
-def media_reference(event):
-    """Keep the source's stable object keys, never temporary signed download URLs."""
+def media_reference(event, story=None):
+    """Keep the source's stable object keys, never temporary signed download URLs.
+
+    A nest box recording's files are links that play without a login, so they are
+    never kept: only its story, from which fresh links are read when needed.
+    """
     def stable(value):
         return not isinstance(value, str) or not (
             value.startswith(("http://", "https://")) and urlsplit(value).query
@@ -55,7 +59,7 @@ def media_reference(event):
         value = event.details.get(key)
         if isinstance(value, str) and not urlsplit(value).query:
             details[key] = value
-    return {
+    reference = {
         "alarm_id": event.alarm_id,
         "timestamp": event.timestamp,
         "ai_status": event.ai_status,
@@ -66,11 +70,30 @@ def media_reference(event):
         "raw": raw,
         "details": details,
     }
+    if story:
+        reference["story"] = str(story)
+    return reference
 
 
 def restore_event(reference):
     """Reconstruct the source event needed to request a fresh media link."""
-    return BirdfyEvent(**reference)
+    return BirdfyEvent(**{key: value for key, value in reference.items() if key != "story"})
+
+
+def supports_stories(api):
+    """ha-birdfy 0.13.1 and later read the recordings of nest boxes (Stories)."""
+    return (hasattr(api, "async_get_stories") and hasattr(api, "async_get_story_moments")
+            and hasattr(BirdfyEvent, "from_story"))
+
+
+async def async_stories(api, serial):
+    """The stories of a nest box, newest first (ID, start and end only)."""
+    return list(await api.async_get_stories(serial))
+
+
+async def async_story_visits(api, serial, story_id):
+    """Every recording of a story as a visit, newest first, with its file links."""
+    return [BirdfyEvent.from_story(moment) for moment in await api.async_get_story_moments(serial, story_id)]
 
 
 async def async_cloud_counts(api, serial):

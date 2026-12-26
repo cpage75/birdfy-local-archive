@@ -37,11 +37,15 @@ from .storage import (
     _stage_move,
 )
 from .history import (
-    async_cloud_counts, async_cloud_species, async_event_page,
-    is_bird, media_reference, restore_event,
+    async_cloud_counts, async_cloud_species, async_event_page, async_stories, async_story_visits,
+    is_bird, media_reference, restore_event, supports_stories,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class StoryUnavailable(Exception):
+    """A nest box story can't be read just now; its visits are tried again later."""
 SOURCE_DOMAIN = "birdfy_connect"
 VIDEO_ENABLED = "input_boolean.birdfy_archive_save_videos"
 VIDEO_DAYS = "input_number.birdfy_archive_video_retention_days"
@@ -69,6 +73,12 @@ MAX_PHOTO_SIZE = 30 * 1024 * 1024
 MEDIA_GONE_ATTEMPTS = 5
 CATCH_UP_INTERVAL = timedelta(hours=6)
 CATCH_UP_MAX_PAGES = 20
+# Nest boxes: their list of stories, and a story's recordings with fresh file links.
+STORY_LIST_SECONDS = 3600
+STORY_FILES_SECONDS = 1800
+STORY_RETRY_SECONDS = 600  # a story that couldn't be read is asked again after this
+STORY_FRESH_SECONDS = 60  # a read this recent counts as fresh (the import and catch-up share it)
+STORYLESS_READS = 3  # catch-ups that must miss a recording's story before it is given up
 # Moving saved files to a new location: so long at each scan, a file at a time.
 MOVE_SECONDS_PER_SCAN = 90
 CATCH_UP_MAX_ERRORS = 8  # with waits of 10, 20, 30 ... minutes: about 5 hours in all
@@ -106,6 +116,18 @@ def _species(names):
     cleaned = (re.sub(r"\s*\((male|female)\)$", "", name.strip(), flags=re.I)
                for name in names if isinstance(name, str))
     return sorted({name for name in cleaned if name.lower() not in {"", "bird", "unknown", "unknown bird", "none"}})
+
+
+def _waits_for_story(event, record):
+    """A nest box recording whose story isn't known yet.
+
+    Its files can only be found there, so it waits for the import or catch-up to read
+    its story (a live one, with its links, doesn't).
+    """
+    media = record.get("media")
+    return (isinstance(media, dict) and not media.get("story")
+            and (media.get("raw") or {}).get("type") == "story"
+            and getattr(event, "story_files", None) is None)
 
 
 def _save_photo(root, folder, filename, data):
@@ -513,6 +535,10 @@ class BirdfyArchiveSensor(SensorEntity):
         self._photo_bytes = 0
         self._photo_count = 0
         self._last_catch_up = {}
+        self._story_lists = {}  # nest box serial -> (monotonic time, its stories newest first)
+        self._story_files = {}  # (serial, story) -> (monotonic time, {recording ID: visit} or None)
+        self._story_errors = {}  # nest box serial -> failed catch-ups in a row
+        self._story_counted = {}  # (serial, kind, recording, reason) -> the story read it was counted against
         self._photo_free = None
         self._video_free = None
         self._photo_oldest = None
@@ -953,8 +979,12 @@ class BirdfyArchiveSensor(SensorEntity):
             history["devices"] = {}
             history["motion_imported"] = True
 
-    def _record_event(self, serial, event):
-        """Merge a source event into the deduplicated local history."""
+    def _record_event(self, serial, event, story=None, known=False):
+        """Merge a source event into the deduplicated local history.
+
+        story is the nest box story a recording belongs to, if it is one; known when it
+        was read from that story itself, rather than taken to be the current one.
+        """
         if not event.alarm_id or not event.timestamp:
             return False
         bird = is_bird(event)
@@ -980,7 +1010,18 @@ class BirdfyArchiveSensor(SensorEntity):
         elif bird and record.pop("motion", None):
             # Birdfy identified a bird after first reporting only motion.
             changed = True
-        reference = media_reference(event)
+        saved = record["media"].get("story") if isinstance(record.get("media"), dict) else None
+        if saved and not known:
+            story = saved  # only a read of the story itself moves a recording to another
+        elif known and story and saved != story:
+            # Found in (another) story: tries counted where its files weren't don't apply.
+            for name in ("photo_unavailable", "video_unavailable", "photo_empty_responses",
+                         "video_empty_responses", "photo_failed_attempts", "video_failed_attempts"):
+                if record.pop(name, None) is not None:
+                    changed = True
+        reference = media_reference(event, story)
+        if story and record.pop("story_reads", None) is not None:
+            changed = True
         if record.get("media") != reference:
             changed = True
         if changed:
@@ -997,9 +1038,16 @@ class BirdfyArchiveSensor(SensorEntity):
             return
         history = self._data.setdefault("history_import", {"devices": {}, "counts": {}})
         progress = history["devices"].setdefault(serial, {"pages": 0, "start_ms": self._history_start_ms})
+        if progress.get("complete") and "stories" not in progress and self._is_nest(serial, coordinator):
+            # Imported before nest boxes were read from their Stories: read them once now.
+            for name in ("complete", "error", "errors", "retry_at"):
+                progress.pop(name, None)
+            progress["stories"] = []
         if progress.get("complete") and serial in history["counts"] and "species" in history:
             return
-        if not progress.get("complete"):
+        if not progress.get("complete") and self._is_nest(serial, coordinator):
+            await self._import_stories(serial, coordinator, progress)
+        elif not progress.get("complete"):
             for _ in range(HISTORY_PAGES_PER_SCAN):
                 try:
                     events, next_cursor, count = await async_event_page(coordinator.api, serial, progress)
@@ -1045,6 +1093,194 @@ class BirdfyArchiveSensor(SensorEntity):
                 _LOGGER.debug("Cloud species import unavailable: %s", type(err).__name__)
         await self._store.async_save(self._data)
 
+    def _is_nest(self, serial, coordinator):
+        """A nest box, whose recordings are read from its Stories instead of the event list."""
+        state = getattr(coordinator, "states", {}).get(serial)
+        device = getattr(state, "device", None)
+        return bool(getattr(device, "is_nest", False)) and supports_stories(coordinator.api)
+
+    async def _stories(self, serial, coordinator):
+        """The stories of a nest box, newest first, looked up at most hourly."""
+        cached = self._story_lists.get(serial)
+        if cached and time.monotonic() - cached[0] < STORY_LIST_SECONDS:
+            return cached[1]
+        stories = await async_stories(coordinator.api, serial)
+        self._story_lists[serial] = (time.monotonic(), stories)
+        return stories
+
+    async def _current_story(self, serial, coordinator):
+        """The story a nest box records now: ha-birdfy's own recent note of it, else the list.
+
+        Errors are raised, so a caller can try again later.
+        """
+        known = getattr(coordinator.api, "_current_story", {}).get(serial)
+        if (isinstance(known, tuple) and len(known) >= 2 and known[0]
+                and isinstance(known[1], (int, float))
+                and time.monotonic() - known[1] < STORY_LIST_SECONDS):
+            return str(known[0])
+        stories = await self._stories(serial, coordinator)
+        if not stories:
+            return None
+        # An open story first; a brand-new one may not have a start time yet.
+        return max(stories, key=lambda story: (
+            story.end is None,
+            story.start if story.start is not None else (float("inf") if story.end is None else story.end),
+        )).story_id
+
+    async def _story_visits(self, serial, coordinator, story, fresh=False):
+        """A story's recordings by ID, with file links, read again after a while.
+
+        A failed read is remembered for a while too, so many visits of one story don't
+        each ask again. A story Birdfy no longer has (a client error) has no recordings.
+        """
+        cached = self._story_files.get((serial, story))
+        age = time.monotonic() - cached[0] if cached else None
+        if cached and cached[1] is None and not fresh and age < STORY_RETRY_SECONDS:
+            raise StoryUnavailable
+        if cached and cached[1] is not None and age < (STORY_FRESH_SECONDS if fresh else STORY_FILES_SECONDS):
+            return cached[1]
+        try:
+            visits = {event.alarm_id: event
+                      for event in await async_story_visits(coordinator.api, serial, story)}
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            if getattr(err, "http_status", None) not in (400, 404, 410):
+                self._story_files[(serial, story)] = (time.monotonic(), None)
+                raise
+            visits = {}
+        if len(self._story_counted) > 5000:
+            self._story_counted.clear()  # only ever a guard against counting twice
+        self._story_files[(serial, story)] = (time.monotonic(), visits)
+        return visits
+
+    async def _record_story(self, serial, coordinator, story, fresh=False):
+        """Record every recording of a story; returns whether anything changed."""
+        changed = False
+        for event in (await self._story_visits(serial, coordinator, story, fresh)).values():
+            changed = self._record_event(serial, event, story, known=True) or changed
+        return changed
+
+    async def _import_stories(self, serial, coordinator, progress):
+        """Import a nest box's earlier recordings, one story per scan, oldest first.
+
+        Stories that ended before the import range are skipped. Errors wait longer
+        each time (as the catch-up does) before the import gives up.
+        """
+        if progress.get("retry_at", 0) > dt_util.utcnow().timestamp():
+            return
+        done = progress.setdefault("stories", [])
+        try:
+            stories = await self._stories(serial, coordinator)
+            start = self._history_start_ms
+            remaining = [
+                story.story_id for story in stories
+                if story.story_id not in done
+                and not (start and story.end and story.end * 1000 < start)
+            ]
+            if remaining:
+                story = remaining[-1]
+                await self._record_story(serial, coordinator, story, fresh=True)
+                done.append(story)
+                progress["pages"] = progress.get("pages", 0) + 1
+            if len(remaining) <= 1:
+                progress["complete"] = True
+            for name in ("error", "errors", "retry_at"):
+                progress.pop(name, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            errors = progress["errors"] = progress.get("errors", 0) + 1
+            progress["error"] = type(err).__name__
+            if errors >= CATCH_UP_MAX_ERRORS:
+                progress["complete"] = True
+                progress.pop("retry_at", None)
+                _LOGGER.warning("Birdfy nest box import gave up: %s", type(err).__name__)
+            else:
+                progress["retry_at"] = dt_util.utcnow().timestamp() + 600 * errors
+                _LOGGER.warning("Birdfy nest box import paused: %s", type(err).__name__)
+        await self._store.async_save(self._data)
+
+    async def _story_event(self, serial, coordinator, event, record, kind):
+        """The visit with its file links, and when its story was read (None if not from one).
+
+        A nest box recording's links are read from its story. The visit is None when the
+        story no longer lists it (Birdfy has deleted it). A miss counts once per read of
+        the story, for photos and videos each, so one incomplete read can't use up a
+        visit's tries: StoryUnavailable means wait for the next read.
+        """
+        story = (record.get("media") or {}).get("story")
+        if not story or getattr(event, "story_files", None) is not None:
+            return event, None
+        visits = await self._story_visits(serial, coordinator, story)
+        read_at = self._story_files[(serial, story)][0]
+        if event.alarm_id in visits:
+            if any(self._story_counted.get((serial, kind, event.alarm_id, reason)) == read_at
+                   for reason in ("gone", "empty")):
+                raise StoryUnavailable  # these links failed already: wait for a new read
+            return visits[event.alarm_id], read_at
+        if not self._story_once(serial, kind, event.alarm_id, read_at, "missing"):
+            raise StoryUnavailable
+        return None, read_at
+
+    def _story_once(self, serial, kind, recording, read_at, reason):
+        """True the first time a recording fails for this reason against a read of its story."""
+        key = (serial, kind, recording, reason)
+        if self._story_counted.get(key) == read_at:
+            return False
+        self._story_counted[key] = read_at
+        return True
+
+    def _note_story_gap(self, serial, live, newest):
+        """Note when recordings of a nest box may have been missed; True if newly noted.
+
+        That is when the live recordings that count (inside the import range) are all
+        newer than the newest saved one. The catch-up then runs now, and keeps at it
+        (even across restarts) until a read of the story succeeds. At least one of them
+        is saved on that scan, so the same live recordings never note it again.
+        """
+        start = self._history_start_ms / 1000 if self._history_start_ms else None
+        times = [event.timestamp for event in live if event.timestamp]
+        floor = max((value for value in (newest, start) if value is not None), default=None)
+        pending = self._data.setdefault("story_catch_up", {})
+        if (not times or pending.get(serial) or (start is not None and max(times) < start)
+                or (floor is not None and min(times) <= floor)):
+            return False
+        pending[serial] = True
+        self._last_catch_up.pop(serial, None)
+        return True
+
+    def _storyless(self, serial):
+        """Saved nest box recordings whose story isn't known yet."""
+        prefix = f"{serial}:"
+        return [
+            record for key, record in self._data["events"].items()
+            if key.startswith(prefix) and _waits_for_story(None, record)
+            and ((self._save_photos and not record.get("complete") and not record.get("photo_unavailable"))
+                 or (self._save_videos and not record.get("video_complete")
+                     and not record.get("video_unavailable")))
+        ]
+
+    def _give_up_storyless(self, serial):
+        """Recordings still without a story after a few reads: Birdfy no longer lists them.
+
+        Only while nothing else could still find their story (the import is done or off).
+        """
+        imported = self._data.get("history_import", {}).get("devices", {}).get(serial, {})
+        if self._import_enabled and not imported.get("complete"):
+            return False
+        changed = False
+        for record in self._storyless(serial):
+            record["story_reads"] = record.get("story_reads", 0) + 1
+            changed = True
+            if record["story_reads"] >= STORYLESS_READS:
+                record.pop("story_reads")
+                if self._save_photos and not record.get("complete"):
+                    record["photo_unavailable"] = True
+                if self._save_videos and not record.get("video_complete"):
+                    record["video_unavailable"] = True
+        return changed
+
     def _catch_up_due(self, serial, was_connected):
         """After a restart or a lost connection, and every few hours as a safety net."""
         last = self._last_catch_up.get(serial)
@@ -1065,6 +1301,8 @@ class BirdfyArchiveSensor(SensorEntity):
         hide is still read. Birdfy lists newest first, so an unfinished catch-up is kept
         (in the history file) and resumed, rather than started again from the newest visit.
         """
+        if self._is_nest(serial, coordinator):
+            return await self._catch_up_story(serial, coordinator, newest)
         pending = self._data.setdefault("catch_up", {})
         progress = pending.get(serial)
         now_ms = int(dt_util.utcnow().timestamp() * 1000)
@@ -1130,6 +1368,54 @@ class BirdfyArchiveSensor(SensorEntity):
         await self._store.async_save(self._data)
         return changed
 
+    async def _catch_up_story(self, serial, coordinator, newest):
+        """Read the current story of a nest box when recordings may have been missed.
+
+        That is after a gap the scan noted (kept until a read succeeds), when a new story
+        has begun (the one before is read once more, for its last recordings), or while
+        saved recordings don't know their story yet.
+        """
+        pending = self._data.setdefault("story_catch_up", {})
+        seen = self._data.setdefault("stories_seen", {})
+        changed = False
+        retry = None
+        try:
+            story = await self._current_story(serial, coordinator)
+            previous = seen.get(serial)
+            storyless = self._storyless(serial)
+            if story and (pending.get(serial) or previous != story or storyless):
+                changed = await self._record_story(serial, coordinator, story, fresh=True)
+                if previous and previous != story:
+                    changed = await self._record_story(serial, coordinator, previous, fresh=True) or changed
+                if previous != story:
+                    seen[serial] = story
+                    changed = True
+            if storyless:
+                # Not in the current story, the one before or the imported ones.
+                changed = self._give_up_storyless(serial) or changed
+            if pending.pop(serial, None):
+                changed = True
+            self._story_errors.pop(serial, None)
+        except asyncio.CancelledError:
+            self._last_catch_up.pop(serial, None)
+            raise
+        except Exception as err:
+            errors = self._story_errors[serial] = self._story_errors.get(serial, 0) + 1
+            if errors >= CATCH_UP_MAX_ERRORS:
+                _LOGGER.warning("Birdfy nest box catch-up gave up: %s", type(err).__name__)
+                self._story_errors.pop(serial, None)
+                pending.pop(serial, None)
+                changed = True
+            else:
+                _LOGGER.warning("Birdfy nest box catch-up paused: %s", type(err).__name__)
+                retry = timedelta(minutes=10 * errors)
+        self._last_catch_up[serial] = (
+            dt_util.utcnow() if retry is None else dt_util.utcnow() - CATCH_UP_INTERVAL + retry
+        )
+        if changed:
+            await self._store.async_save(self._data)
+        return changed
+
     async def _scan(self):
         events = self._data["events"]
         candidates = []
@@ -1168,11 +1454,40 @@ class BirdfyArchiveSensor(SensorEntity):
                         names[serial] = name.strip()
                         changed = True
                 newest = self._newest_saved(serial)  # before the live events below
+                latest = {event.alarm_id for event in device_state.recent_events}
                 recent = {event.alarm_id: event for event in device_state.recent_events}
                 recent.update(device_state.today_visits)
+                story = None
+                if self._is_nest(serial, coordinator) and any(
+                    getattr(event, "story_files", None) is not None for event in recent.values()
+                ):
+                    try:
+                        story = await self._current_story(serial, coordinator)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:
+                        _LOGGER.debug("Birdfy nest box stories unavailable: %s", type(err).__name__)
+                    if any(
+                        (events.get(f"{serial}:{event.alarm_id}", {}).get("media") or {}).get("story")
+                        not in (None, story)
+                        for event in device_state.recent_events
+                    ):
+                        # The live recordings are from another story than the current one
+                        # (ha-birdfy hasn't read the new one yet): the catch-up sorts them out.
+                        story = None
+                if self._is_nest(serial, coordinator):
+                    changed = self._note_story_gap(serial, device_state.recent_events, newest) or changed
                 for event in recent.values():
-                    changed = self._record_event(serial, event) or changed
-                    recent_objects[f"{serial}:{event.alarm_id}"] = event
+                    # Only the latest recordings are from the current story; earlier ones
+                    # today may be from the one before. Those get theirs from the catch-up.
+                    in_story = story if (
+                        getattr(event, "story_files", None) is not None and event.alarm_id in latest
+                    ) else None
+                    changed = self._record_event(serial, event, in_story) or changed
+                    if getattr(event, "story_files", None) is None or event.alarm_id in latest:
+                        # An earlier nest box recording kept only in today's list has old
+                        # links: its story gives fresh ones.
+                        recent_objects[f"{serial}:{event.alarm_id}"] = event
                 await self._import_history(serial, coordinator)
                 if self._catch_up_due(serial, was_connected):
                     changed = await self._catch_up(serial, coordinator, newest) or changed
@@ -1182,6 +1497,8 @@ class BirdfyArchiveSensor(SensorEntity):
             if not coordinator or "media" not in record:
                 continue
             event = recent_objects.get(key) or restore_event(record["media"])
+            if _waits_for_story(event, record):
+                continue
             if self._save_photos and (not photo_cutoff or record["day"] >= photo_cutoff) and not record.get("complete", False) and not record.get("photo_unavailable"):
                 candidates.append((event.timestamp, serial, event, coordinator, key))
             if video_enabled and (not cutoff or record["day"] >= cutoff) and not record.get("video_complete") and not record.get("video_unavailable"):
@@ -1721,7 +2038,14 @@ class BirdfyArchiveSensor(SensorEntity):
         return unavailable != before
 
     async def _archive_visit(self, serial, event, coordinator, record):
-        urls = await coordinator.api.async_get_event_picture_urls(serial, event)
+        try:
+            event, read_at = await self._story_event(serial, coordinator, event, record, "photo")
+        except StoryUnavailable:
+            return False
+        urls = await coordinator.api.async_get_event_picture_urls(serial, event) if event else []
+        if not urls and event and read_at is not None and \
+                not self._story_once(serial, "photo", event.alarm_id, read_at, "empty"):
+            return False
         if not urls:
             record["photo_empty_responses"] = record.get("photo_empty_responses", 0) + 1
             if record["photo_empty_responses"] >= 3:
@@ -1781,6 +2105,8 @@ class BirdfyArchiveSensor(SensorEntity):
             # Progress, or only transient errors such as timeouts: keep trying.
             record.pop("photo_failed_attempts", None)
             return changed
+        if read_at is not None and not self._story_once(serial, "photo", event.alarm_id, read_at, "gone"):
+            return changed  # refused again on the same links: count it after a fresh read
         record["photo_failed_attempts"] = record.get("photo_failed_attempts", 0) + 1
         if record["photo_failed_attempts"] >= MEDIA_GONE_ATTEMPTS:
             # Keep any photos already saved; stop requesting the ones that are gone.
@@ -1790,7 +2116,14 @@ class BirdfyArchiveSensor(SensorEntity):
 
     async def _archive_video(self, serial, event, coordinator, record, cutoff, limit):
         """Fetch fresh links, stream clips to disk, and enforce a separate video budget."""
-        urls = await coordinator.api.async_get_event_video_urls(serial, event)
+        try:
+            event, read_at = await self._story_event(serial, coordinator, event, record, "video")
+        except StoryUnavailable:
+            return
+        urls = await coordinator.api.async_get_event_video_urls(serial, event) if event else []
+        if not urls and event and read_at is not None and \
+                not self._story_once(serial, "video", event.alarm_id, read_at, "empty"):
+            return
         if not urls:
             record["video_empty_responses"] = record.get("video_empty_responses", 0) + 1
             if record["video_empty_responses"] >= 3:
@@ -1872,9 +2205,11 @@ class BirdfyArchiveSensor(SensorEntity):
             record["video_complete"] = True
             record.pop("video_failed_attempts", None)
         elif gone and not saved and len(archived) + too_large + gone >= len(urls):
-            # Every remaining clip was refused on fresh links.
-            record["video_failed_attempts"] = record.get("video_failed_attempts", 0) + 1
-            if record["video_failed_attempts"] >= MEDIA_GONE_ATTEMPTS:
+            # Every remaining clip was refused on fresh links (for a nest box, counted
+            # once per read of its story).
+            if read_at is None or self._story_once(serial, "video", event.alarm_id, read_at, "gone"):
+                record["video_failed_attempts"] = record.get("video_failed_attempts", 0) + 1
+            if record.get("video_failed_attempts", 0) >= MEDIA_GONE_ATTEMPTS:
                 record["video_complete" if archived else "video_unavailable"] = True
         else:
             # Progress, or a temporary problem such as low space: keep trying.

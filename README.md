@@ -16,6 +16,7 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 - **New species.** The Bird visits card highlights species seen for the first time, compared with every earlier saved visit and your Birdfy account's species collection.
 - **Local photos and videos.** Save photos, videos or both once you turn them on. Each has its own retention period, storage limit and storage location, and free space is watched so the disk never fills up.
 - **Network storage.** Save to a NAS added in Home Assistant's storage settings. When you change the location, the files already saved can be moved there in the background, checked file by file.
+- **Nest boxes.** A Birdfy Nest's recordings count as visits, and its photos and clips (inside and outside camera) are saved like a feeder's, including recordings from earlier Stories.
 - **Motion events (optional).** Also save the photos and videos of events where Birdfy saw motion but identified no bird. They appear in the gallery under **Motion** and never count toward visit statistics.
 - **Your Collection.** Save favourite photos and videos from the gallery to keep them forever. The time and space limits never delete them.
 - **Delete saved media** from the settings when you want the space back, with your Collection kept unless you say otherwise.
@@ -24,7 +25,7 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 ## Requirements
 
 - Home Assistant 2026.3 or later.
-- [ha-birdfy](https://github.com/adkulik/ha-birdfy), installed and signed in. Tested with v0.15.0.
+- [ha-birdfy](https://github.com/adkulik/ha-birdfy), installed and signed in. Tested with v0.15.2. Nest boxes need v0.13.1 or later.
 
 ## Installation
 
@@ -178,6 +179,7 @@ Include these in your backups. Home Assistant's backups include the media folder
 - **The history import** pages through your Birdfy event history in the background, and resumes after a restart.
 - **Downloads** are paced, newest first, with larger batches while an import is catching up. Once a space limit is full, only visits newer than the oldest saved file are downloaded, so nothing is downloaded just to be deleted; raising the limit fetches the others while Birdfy still serves them. Downloads stop when less than 2 GB of free space remains.
 - **Motion events.** With **Save motion events** on, events where Birdfy identified no bird are saved with their photos and videos, if photo or video saving is on, using the same retention and storage limits as visits. They are kept out of every visit, species and per-camera statistic; the archive sensor reports them separately as `motion_events`. Turning the setting on also reads the history import range once more to find past motion events; visits already saved are not duplicated. If Birdfy identifies a bird later, the event becomes a normal visit.
+- **Nest boxes** record Stories (a nesting season) instead of a visit list. Each recording becomes a visit, with a cover photo and a clip from each camera. Earlier recordings are imported story by story, within the history import range, and catching up reads the whole current story. Birdfy's links to these files play without a login, so they are never stored: the archive keeps only the story and recording IDs, and reads fresh links from the story when it downloads. Birdfy still lists some old recordings whose files are gone; those are given up after a few tries. Nest box support is new and hasn't been tested on a real nest box yet.
 - **Unfinished downloads.** Files are written under a temporary name and renamed once complete, so a restart or crash never leaves a broken photo or video. Anything a restart cut off is downloaded again in full, and the leftover temporary files are removed when Birdfy Local Archive starts.
 - **A history file that can't be read.** If `.storage/birdfy_archive.history` holds something unexpected (edited by hand, for example), the archive starts a new history and keeps a copy of the old file as `.storage/birdfy_archive.history.unreadable`, with a warning in the log, because Birdfy only keeps recent visits.
 - **Unavailable media.** Birdfy removes old media from its cloud over time, so older photos and videos can only be saved while Birdfy still serves them. When Birdfy refuses a visit's media five times in a row, the archive stops requesting it. Timeouts, rate limiting and storage problems are retried. A video larger than the whole video storage limit is skipped.
