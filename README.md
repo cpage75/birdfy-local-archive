@@ -3,7 +3,7 @@
 A Home Assistant companion integration for [ha-birdfy](https://github.com/adkulik/ha-birdfy). It keeps a permanent, local record of your bird feeder visits, can save the photos and videos to your own storage, and adds statistics and dashboard cards. It uses ha-birdfy's existing account connection, so there is no second Birdfy login.
 
 <p align="center">
-  <img src="docs/recap-card.png" alt="Bird visits card showing this month's visits, species, active days, photos and a species breakdown" width="560">
+  <img src="docs/recap-card.png" alt="Bird visits card showing this month's visits, species, active days, photos, new species, visits by time of day and a species breakdown" width="560">
 </p>
 
 > This is an independent community project. It is not affiliated with, endorsed by, or supported by Birdfy or the ha-birdfy project. Birdfy is a trademark of its respective owner.
@@ -14,15 +14,17 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 - **Import earlier visits.** On setup, choose to import older visits from your Birdfy account: all available history, or a set number of days.
 - **Statistics.** Visits, species, active days and photos for today, yesterday, this week, this month, last month, every past month and all time, with a species breakdown and your Birdfy species collection with first-seen dates. With more than one camera, every figure is also available per camera.
 - **New species.** The Bird visits card highlights species seen for the first time, compared with every earlier saved visit and your Birdfy account's species collection.
-- **Local photos and videos.** Save photos, videos or both once you turn them on. Each has its own retention period, storage limit and storage location, including a network share.
+- **Local photos and videos.** Save photos, videos or both once you turn them on. Each has its own retention period, storage limit and storage location, and free space is watched so the disk never fills up.
+- **Network storage.** Save to a NAS added in Home Assistant's storage settings. When you change the location, the files already saved can be moved there in the background, checked file by file.
 - **Motion events (optional).** Also save the photos and videos of events where Birdfy saw motion but identified no bird. They appear in the gallery under **Motion** and never count toward visit statistics.
 - **Your Collection.** Save favourite photos and videos from the gallery to keep them forever. The time and space limits never delete them.
+- **Delete saved media** from the settings when you want the space back, with your Collection kept unless you say otherwise.
 - **Dashboard cards.** Latest visitor, monthly recap, a species life list and a media gallery, all with visual editors. No YAML needed.
 
 ## Requirements
 
 - Home Assistant 2026.3 or later.
-- [ha-birdfy](https://github.com/adkulik/ha-birdfy), installed and signed in. Tested with v0.12.0.
+- [ha-birdfy](https://github.com/adkulik/ha-birdfy), installed and signed in. Tested with v0.15.0.
 
 ## Installation
 
@@ -46,7 +48,7 @@ On Home Assistant 2026.10 or earlier, add the same link in HACS under **Custom r
 2. Choose whether to save photos and videos, where to keep them, how long to keep them, and whether to import earlier visits.
 3. Refresh your browser. The dashboard cards are registered automatically.
 
-To change settings later, choose **Configure** on the integration and pick **Photo storage and retention**, **Video storage and retention**, **History import** or **Delete saved media**.
+To change settings later, choose **Configure** on the integration and pick **Photo storage and retention**, **Video storage and retention**, **History import** or **Delete saved media**. While saved files are being moved to a new location, **Stop moving saved files** is there too.
 
 ## Dashboard cards
 
@@ -60,11 +62,11 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 | **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** in the species filter, and the card can hide them. Tap to view full size. Videos download completely before autoplay by default, with optional streaming. |
 
 <p>
-  <img src="docs/latest-card.png" alt="Latest visitor card" width="300">
-  <img src="docs/recap-card.png" alt="Bird visits card" width="430">
+  <img src="docs/latest-card.png" alt="Latest visitor card with a photo, species, visit time and battery" width="300">
+  <img src="docs/life-list-card.png" alt="Species life list card sorted by newest species, with visits and first and last sighting" width="390">
 </p>
 <p>
-  <img src="docs/gallery-card.png" alt="Bird gallery card with photo thumbnails and month, date and species filters" width="740">
+  <img src="docs/gallery-card.png" alt="Bird gallery card with photo thumbnails, month, date and species filters, a Collection button and stars on saved favourites" width="740">
 </p>
 
 <sub>Screenshots use demo data, and the bird pictures are illustrations, not camera photos.</sub>
@@ -150,7 +152,7 @@ Open a photo or video in the gallery card and select **Save to Collection** to k
 
 On Home Assistant OS, add the share under **Settings → System → Storage → Add network storage** with the usage set to **Media**. It then appears as a choice in the photo and video storage settings. Home Assistant manages the share's credentials. Network storage set up as **Share** or **Backup** is listed too, marked as needing Media: the gallery and the media browser only read files under `/media`, so change its usage to Media (or remove it and add it again as Media) before choosing it.
 
-If the share disconnects, saving pauses for that media type and resumes when it reconnects. If it stays unavailable for more than a day, a warning appears in **Settings → Repairs**. Photos and videos are handled independently. When you choose a share, the settings suggest raising the limits, since the share's own free space is still watched. Saving to a share has not yet been tested on a real NAS.
+If the share disconnects, saving pauses for that media type and resumes when it reconnects. If it stays unavailable for more than a day, a warning appears in **Settings → Repairs**. Photos and videos are handled independently. When you choose a share, the settings suggest raising the limits, since the share's own free space is still watched. Each storage choice shows its free space, for example "Backyard_NAS · 2.3 TB free". Tested on a real NAS over NFS, including moving a whole archive to it and the share disconnecting and coming back.
 
 When you change the storage location in **Configure** and photos or videos are already saved, the settings ask whether to **move them** or **leave them where they are**. A move runs in the background a little at a time: each file is copied, checked and only then deleted from the old location, your Collection moves too, and new downloads to the new location wait until it's done. A notification says when it's finished. A move survives restarts, waits while either location is unavailable, and stops (keeping every file) if the new location runs low on space. While it runs, Collection changes, **Delete saved media** and another location change for that archive wait; **Configure → Stop moving saved files** ends it early, leaving the moved files at the new location and the rest where they were. Two names for the same share are recognised, and nothing is moved between them. Files left behind stay where they are, but the gallery, the Collection and the limits only use the new location.
 
