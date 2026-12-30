@@ -115,6 +115,7 @@ def _schema(settings, kind, mounts, free=None):
     if kind == "photo":
         fields[vol.Required("save_photos", default=settings["save_photos"])] = selector.BooleanSelector()
         fields[vol.Required("save_motion", default=settings["save_motion"])] = selector.BooleanSelector()
+        fields[vol.Required("save_animals", default=settings["save_animals"])] = selector.BooleanSelector()
     if kind == "video":
         fields[vol.Required("save_videos", default=settings["save_videos"])] = selector.BooleanSelector()
     fields.update({
@@ -290,7 +291,7 @@ def _location(mount):
 def _belongs(key, kind):
     """A setting of the photo or video archive."""
     return (key.startswith(f"{kind}_") or key == f"save_{kind}s"
-            or (kind == "photo" and key == "save_motion"))
+            or (kind == "photo" and key in ("save_motion", "save_animals")))
 
 
 def _mount_of(root):
@@ -395,7 +396,7 @@ class _StorageSteps:
                 # Keep the chosen location and switches; the limits go back to valid values.
                 kept = {
                     key: value for key, value in user_input.items()
-                    if key in ("save_photos", "save_motion", "save_videos", f"{kind}_media_mount")
+                    if key in ("save_photos", "save_motion", "save_animals", "save_videos", f"{kind}_media_mount")
                 }
                 settings = {**settings, **kept}
                 if settings[f"{kind}_media_mount"] == LOCAL_STORAGE:

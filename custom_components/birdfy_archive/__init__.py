@@ -17,6 +17,7 @@ from .frontend import async_setup_frontend
 
 STORAGE_ISSUES = (
     "low_space_photo", "low_space_video", "share_unavailable_photo", "share_unavailable_video",
+    "source_saving",
 )
 
 

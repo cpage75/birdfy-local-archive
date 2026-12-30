@@ -8,6 +8,7 @@
         "data": {
           "save_photos": "Save visit photos",
           "save_motion": "Save motion events",
+          "save_animals": "Save animal visits",
           "photo_media_mount": "Save photos to",
           "photo_retention_days": "Keep photos for",
           "photo_storage_limit_gib": "Maximum photo storage"
@@ -15,6 +16,7 @@
         "data_description": {
           "save_photos": "Save the photos of bird visits automatically. Turning this off stops new downloads; photos already saved stay, and the limits still apply to them.",
           "save_motion": "Also save photos and videos of motion events where no bird was identified. They appear in the gallery under Motion and never count toward visit statistics. Turning this on also imports past motion events within your history import range.",
+          "save_animals": "Also save photos and videos of animals Birdfy recognizes, such as squirrels. They appear in the gallery under the animal's name and never count toward visit statistics. Turning this on also imports past animal visits within your history import range.",
           "photo_media_mount": "Use Home Assistant storage or a media drive connected in Settings › System › Storage.",
           "photo_retention_days": "Photos from visits older than this are permanently deleted. Choose Keep forever, or enter a custom number of days.",
           "photo_storage_limit_gib": "When photos use more than this, the oldest are permanently deleted until they fit. Choose No storage limit to turn this off."
@@ -87,6 +89,7 @@
         "data": {
           "save_photos": "Save visit photos",
           "save_motion": "Save motion events",
+          "save_animals": "Save animal visits",
           "photo_media_mount": "Save photos to",
           "photo_retention_days": "Keep photos for",
           "photo_storage_limit_gib": "Maximum photo storage"
@@ -94,6 +97,7 @@
         "data_description": {
           "save_photos": "Save the photos of bird visits automatically. Turning this off stops new downloads; photos already saved stay, and the limits still apply to them.",
           "save_motion": "Also save photos and videos of motion events where no bird was identified. They appear in the gallery under Motion and never count toward visit statistics. Turning this on also imports past motion events within your history import range.",
+          "save_animals": "Also save photos and videos of animals Birdfy recognizes, such as squirrels. They appear in the gallery under the animal's name and never count toward visit statistics. Turning this on also imports past animal visits within your history import range.",
           "photo_media_mount": "Use Home Assistant storage or a media drive connected in Settings › System › Storage.",
           "photo_retention_days": "Photos from visits older than this are permanently deleted. Choose Keep forever, or enter a custom number of days.",
           "photo_storage_limit_gib": "When photos use more than this, the oldest are permanently deleted until they fit. Choose No storage limit to turn this off."
@@ -207,6 +211,10 @@
     "share_unavailable": {
       "title": "Birdfy {archive} storage unavailable",
       "description": "{location} has been unavailable for more than a day, so no {archive} are being saved. Check the share in Settings › System › Storage. Saving resumes by itself once it's back. Birdfy removes older media from its cloud over time, so media from the time it was unavailable may not be saved."
+    },
+    "source_saving": {
+      "title": "ha-birdfy is also saving Birdfy media",
+      "description": "ha-birdfy and Birdfy Local Archive are both set to save Birdfy photos, or both set to save videos. They save to separate folders, so the same media would be downloaded twice and use twice the space. Turn off saving in one of them: in ha-birdfy's options, or in the Birdfy Local Archive settings. Files already saved stay where they are."
     }
   },
   "services": {

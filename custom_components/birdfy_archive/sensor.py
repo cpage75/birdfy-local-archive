@@ -38,7 +38,7 @@ from .storage import (
 )
 from .history import (
     async_cloud_counts, async_cloud_species, async_event_page, async_stories, async_story_visits,
-    is_bird, media_reference, restore_event, supports_stories,
+    animal_names, is_animal, is_bird, media_reference, restore_event, supports_stories,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,6 +47,9 @@ _LOGGER = logging.getLogger(__name__)
 class StoryUnavailable(Exception):
     """A nest box story can't be read just now; its visits are tried again later."""
 SOURCE_DOMAIN = "birdfy_connect"
+# ha-birdfy's own photo and video saving (its options), and the warning shown while
+# both it and this archive are saving the same media.
+SOURCE_SAVING_ISSUE = "source_saving"
 VIDEO_ENABLED = "input_boolean.birdfy_archive_save_videos"
 VIDEO_DAYS = "input_number.birdfy_archive_video_retention_days"
 VIDEO_LIMIT = "input_number.birdfy_archive_video_storage_gib"
@@ -90,6 +93,16 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
 })
 
 
+def _source_saving(hass, option):
+    """True when ha-birdfy itself is set to save photos ("save_photos") or videos
+    ("save_videos"), in any account."""
+    return any(
+        entry.options.get(option) is True
+        for entry in hass.config_entries.async_entries(SOURCE_DOMAIN)
+        if entry.state == ConfigEntryState.LOADED
+    )
+
+
 def _media_id(root):
     return "media-source://media_source/local/" + quote(str(root.relative_to(ARCHIVE.parent)), safe="/")
 
@@ -99,15 +112,52 @@ def _slug(value):
 
 
 MOTION = "Motion"
+ANIMAL = "Animal"
 
 
 def _visits(events):
-    """Bird visits only: saved motion events never count toward statistics."""
-    return {key: event for key, event in events.items() if not event.get("motion")}
+    """Bird visits only: saved motion events and animal visits never count toward statistics."""
+    return {key: event for key, event in events.items()
+            if not event.get("motion") and not event.get("animal")}
+
+
+def _animal_labels(record):
+    """An animal visit's names, such as ["Squirrel"], or ["Animal"] when Birdfy gave none."""
+    names = record.get("animal")
+    return [name for name in names if isinstance(name, str) and name] or [ANIMAL] if isinstance(names, list) else [ANIMAL]
+
+
+def _reclassify_animals(events):
+    """Visits saved before animals were told apart that were only an animal (run once).
+
+    ha-birdfy before 0.18 reported a squirrel or a dog as a bird without a species.
+    Birdfy's label flags were kept with each visit, so those can still be found:
+    they become animal visits and stop counting as visits. Their names weren't kept.
+    """
+    changed = False
+    for record in events.values():
+        media = record.get("media")
+        if (record.get("motion") or record.get("animal") or record.get("species")
+                or not isinstance(media, dict) or media.get("species")):
+            continue
+        raw = media.get("raw")
+        try:
+            mask = int(raw.get("labelMask") or 0) if isinstance(raw, dict) else 0
+        except (TypeError, ValueError):
+            continue
+        if mask & 16 and not mask & 32:
+            record["animal"] = [ANIMAL]
+            changed = True
+    return changed
 
 
 def _media_name(record):
-    return "motion" if record.get("motion") else _slug("_".join(record["species"]))
+    if record.get("motion"):
+        return "motion"
+    if record.get("animal"):
+        return "animal_" + (_slug("_".join(_animal_labels(record))) if any(
+            re.search(r"[a-zA-Z0-9]", name) for name in _animal_labels(record)) else "Animal")
+    return _slug("_".join(record["species"]))
 
 
 def _species(names):
@@ -172,7 +222,7 @@ def _camera_id(serial):
 
 
 def _media_index(root, extensions, photo_root, records, month, date, species, offset, limit,
-                 camera="", camera_names=None, motion=True, collection=""):
+                 camera="", camera_names=None, motion=True, collection="", animals=True):
     """Index actual retained files so expired media is never shown in the gallery.
 
     Collection files are listed among the others, newest first, or alone with
@@ -190,6 +240,7 @@ def _media_index(root, extensions, photo_root, records, month, date, species, of
     months = set()
     dates = set()
     species_options = set()
+    animal_options = set()
     matched = []
     for path in reversed(files):
         relative = path.relative_to(root).as_posix()
@@ -197,8 +248,10 @@ def _media_index(root, extensions, photo_root, records, month, date, species, of
         record = records.get(relative)
         if record:
             cameras.add(record["camera"])
-        is_motion = record.get("motion", False) if record else path.parent.name.split("_", 1)[1].startswith("motion_")
-        if is_motion and not motion:
+        kind = path.parent.name.split("_", 1)[1]
+        is_motion = record.get("motion", False) if record else kind.startswith("motion_")
+        is_animal = record.get("animal", False) if record else kind.startswith("animal_")
+        if (is_motion and not motion) or (is_animal and not animals):
             continue
         if camera and (not record or record["camera"] != camera):
             continue
@@ -211,15 +264,22 @@ def _media_index(root, extensions, photo_root, records, month, date, species, of
         if record:
             names = record["species"]
         else:
-            name = re.sub(r"^\d{6}_|_[a-f0-9]{12}$", "", path.parent.name).replace("_", " ")
+            name = re.sub(r"^\d{6}_|_[a-f0-9]{12}$", "", path.parent.name)
+            if is_animal:
+                name = name.removeprefix("animal_").replace("_", " ").strip()
+                name = name[:1].upper() + name[1:] if name else ANIMAL
+            else:
+                name = name.replace("_", " ")
             names = [{"bird": "Unidentified bird", "motion": MOTION}.get(name, name)]
         species_options.update(names)
+        if is_animal:
+            animal_options.update(names)
         if species and species not in names:
             continue
-        matched.append((path, relative, day, names, record, is_motion))
+        matched.append((path, relative, day, names, record, is_motion, is_animal))
     entries = []
     photo_available = _storage_available(photo_root)
-    for path, relative, day, names, record, is_motion in matched[offset:offset + limit]:
+    for path, relative, day, names, record, is_motion, is_animal in matched[offset:offset + limit]:
         time = path.parent.name[:6]
         item = {
             "media_content_id": _media_id(root) + "/" + quote(relative, safe="/"),
@@ -230,6 +290,8 @@ def _media_index(root, extensions, photo_root, records, month, date, species, of
         }
         if is_motion:
             item["motion"] = True
+        if is_animal:
+            item["animal"] = True
         if record and camera_names:
             item["camera"] = camera_names.get(record["camera"], "Camera")
         if path.suffix == ".mp4" and record and photo_available:
@@ -246,8 +308,9 @@ def _media_index(root, extensions, photo_root, records, month, date, species, of
         "total": len(matched),
         "months": sorted(months, reverse=True),
         "dates": sorted(dates, reverse=True),
-        # Motion is listed after the bird species.
-        "species": sorted(species_options, key=lambda name: (name == MOTION, name)),
+        # Animals are listed after the bird species, and Motion last.
+        "species": sorted(species_options, key=lambda name: (
+            2 if name == MOTION else 1 if name in animal_options else 0, name)),
         "cameras": sorted(
             ({"id": cid, "name": (camera_names or {}).get(cid, "Camera")} for cid in cameras),
             key=lambda item: item["name"].casefold(),
@@ -525,6 +588,7 @@ class BirdfyArchiveSensor(SensorEntity):
         self._save_photos = bool(config["save_photos"])
         self._save_videos = config["save_videos"]
         self._save_motion = bool(config.get("save_motion", False))
+        self._save_animals = bool(config.get("save_animals", False))
         self._video_days = int(config["video_retention_days"])
         self._video_limit_gib = float(config["video_storage_limit_gib"])
         self._import_enabled = bool(config["import_history"])
@@ -575,6 +639,9 @@ class BirdfyArchiveSensor(SensorEntity):
                 "A copy was kept in .storage/%s", backup.key,
             )
         self._configure_history_import()
+        if not self._data.get("animals_reclassified"):
+            _reclassify_animals(self._data["events"])  # saved just below
+            self._data["animals_reclassified"] = True
         moves = self._data.get("moves")
         if isinstance(moves, dict):
             # A move recorded for a location this archive no longer uses was never started
@@ -600,7 +667,7 @@ class BirdfyArchiveSensor(SensorEntity):
             await self._store.async_save(self._data)
 
     async def async_media_index(self, kind, month, date, species, offset, limit, camera="", motion=True,
-                                collection=""):
+                                collection="", animals=True):
         """Provide a paginated index of retained media and available filters."""
         root = self._video_root if kind == "video" else self._photo_root
         extensions = VIDEO_EXTENSIONS if kind == "video" else PHOTO_EXTENSIONS
@@ -611,14 +678,16 @@ class BirdfyArchiveSensor(SensorEntity):
             for path in paths.values():
                 records[path] = {
                     "camera": camera_id,
-                    "species": [MOTION] if event.get("motion") else event["species"] or ["Unidentified bird"],
+                    "species": ([MOTION] if event.get("motion") else _animal_labels(event) if event.get("animal")
+                                else event["species"] or ["Unidentified bird"]),
                     "motion": bool(event.get("motion")),
+                    "animal": bool(event.get("animal")),
                     "timestamp": event["timestamp"],
                     "photos": tuple(event.get("photos", {}).values()),
                 }
         return await self._hass.async_add_executor_job(
             _media_index, root, extensions, self._photo_root, records,
-            month, date, species, offset, limit, camera, self._camera_names(), motion, collection
+            month, date, species, offset, limit, camera, self._camera_names(), motion, collection, animals
         )
 
     async def async_life_list(self, camera=""):
@@ -845,6 +914,7 @@ class BirdfyArchiveSensor(SensorEntity):
         everything = self._data["events"]
         events = _visits(everything)
         motion = [event for event in everything.values() if event.get("motion")]
+        animals = [event for event in everything.values() if event.get("animal")]
         history = self._data.get("history_import", {})
         devices = history.get("devices", {})
         today = dt_util.now().date()
@@ -871,8 +941,11 @@ class BirdfyArchiveSensor(SensorEntity):
             "motion_enabled": self._save_motion,
             "motion_events": len(motion),
             "motion_photos": sum(len(event.get("photos", {})) for event in motion),
+            "animal_enabled": self._save_animals,
+            "animal_visits": len(animals),
+            "animal_photos": sum(len(event.get("photos", {})) for event in animals),
             "pending_photo_visits": sum(
-                not event.get("complete", False) and not event.get("photo_unavailable")
+                not event.get("complete", False) and not event.get("photo_unavailable") and self._wanted(event)
                 and (not self._photo_days or event["day"] >= (today - timedelta(days=self._photo_days - 1)).isoformat())
                 for event in everything.values()
             ) if self._save_photos else 0,
@@ -893,7 +966,7 @@ class BirdfyArchiveSensor(SensorEntity):
             "cameras": self._camera_summaries(today, previous, months, first, week),
             "pending_video_visits": sum(
                 bool(event.get("media")) and not event.get("video_complete") and not event.get("video_unavailable")
-                and (not self._video_days or event["day"] >= (today - timedelta(days=self._video_days - 1)).isoformat())
+                and self._wanted(event) and (not self._video_days or event["day"] >= (today - timedelta(days=self._video_days - 1)).isoformat())
                 for event in everything.values()
             ) if self._save_videos else 0,
             "unavailable_video_visits": sum(bool(event.get("video_unavailable")) for event in everything.values()),
@@ -978,6 +1051,12 @@ class BirdfyArchiveSensor(SensorEntity):
         elif self._import_enabled and not history.get("motion_imported"):
             history["devices"] = {}
             history["motion_imported"] = True
+        # Animal visits likewise, the first time they're turned on.
+        if not self._save_animals:
+            history.pop("animals_imported", None)
+        elif self._import_enabled and not history.get("animals_imported"):
+            history["devices"] = {}
+            history["animals_imported"] = True
 
     def _record_event(self, serial, event, story=None, known=False):
         """Merge a source event into the deduplicated local history.
@@ -988,11 +1067,16 @@ class BirdfyArchiveSensor(SensorEntity):
         if not event.alarm_id or not event.timestamp:
             return False
         bird = is_bird(event)
+        animal = not bird and is_animal(event)
         key = f"{serial}:{event.alarm_id}"
         events = self._data["events"]
-        if not bird and (events[key].get("motion") is not True if key in events else not self._save_motion):
-            # Motion events are saved only when enabled, and a saved visit is never demoted.
-            return False
+        if not bird:
+            if key in events:
+                saved = events[key]
+                if saved.get("motion") is not True and not (animal and saved.get("animal")):
+                    return False  # a saved visit is never demoted, nor an animal visit to motion
+            elif not (self._save_animals if animal else self._save_motion):
+                return False  # animal visits and motion events are saved only when enabled
         if key not in events and self._history_start_ms and event.timestamp * 1000 < self._history_start_ms:
             return False
         date = dt_util.as_local(dt_util.utc_from_timestamp(event.timestamp))
@@ -1005,10 +1089,22 @@ class BirdfyArchiveSensor(SensorEntity):
             "complete": False,
         })
         changed = False
+        labels = (animal_names(event) or [ANIMAL]) if animal else None
         if not bird and "media" not in record:
-            record["motion"] = True
-        elif bird and record.pop("motion", None):
-            # Birdfy identified a bird after first reporting only motion.
+            if animal:
+                record["animal"] = labels
+            else:
+                record["motion"] = True
+        elif bird:
+            # Birdfy identified a bird after first reporting only motion or an animal.
+            for name in ("motion", "animal"):
+                if record.pop(name, None):
+                    changed = True
+        elif animal and (record.get("motion") or record.get("animal") != labels
+                         and (labels != [ANIMAL] or not record.get("animal"))):
+            # An animal recognised later, or named more precisely; a name is never lost.
+            record.pop("motion", None)
+            record["animal"] = labels
             changed = True
         saved = record["media"].get("story") if isinstance(record.get("media"), dict) else None
         if saved and not known:
@@ -1250,12 +1346,18 @@ class BirdfyArchiveSensor(SensorEntity):
         self._last_catch_up.pop(serial, None)
         return True
 
+    def _wanted(self, record):
+        """Whether a record's media is still to be saved: motion events and animal visits
+        only while their switch is on (what's already saved is kept)."""
+        return not ((record.get("motion") and not self._save_motion)
+                    or (record.get("animal") and not self._save_animals))
+
     def _storyless(self, serial):
         """Saved nest box recordings whose story isn't known yet."""
         prefix = f"{serial}:"
         return [
             record for key, record in self._data["events"].items()
-            if key.startswith(prefix) and _waits_for_story(None, record)
+            if key.startswith(prefix) and _waits_for_story(None, record) and self._wanted(record)
             and ((self._save_photos and not record.get("complete") and not record.get("photo_unavailable"))
                  or (self._save_videos and not record.get("video_complete")
                      and not record.get("video_unavailable")))
@@ -1494,7 +1596,7 @@ class BirdfyArchiveSensor(SensorEntity):
         for key, record in events.items() if self._save_photos or video_enabled else ():
             serial = key.split(":", 1)[0]
             coordinator = coordinators.get(serial)
-            if not coordinator or "media" not in record:
+            if not coordinator or "media" not in record or not self._wanted(record):
                 continue
             event = recent_objects.get(key) or restore_event(record["media"])
             if _waits_for_story(event, record):
@@ -2035,6 +2137,16 @@ class BirdfyArchiveSensor(SensorEntity):
             else:
                 unavailable.pop(kind, None)
                 ir.async_delete_issue(self._hass, DOMAIN, share_issue)
+        if ((self._save_photos and _source_saving(self._hass, "save_photos"))
+                or (video_enabled and _source_saving(self._hass, "save_videos"))):
+            ir.async_create_issue(
+                self._hass, DOMAIN, SOURCE_SAVING_ISSUE,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=SOURCE_SAVING_ISSUE,
+            )
+        else:
+            ir.async_delete_issue(self._hass, DOMAIN, SOURCE_SAVING_ISSUE)
         return unavailable != before
 
     async def _archive_visit(self, serial, event, coordinator, record):

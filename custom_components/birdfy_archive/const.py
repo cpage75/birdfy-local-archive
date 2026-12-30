@@ -14,6 +14,7 @@ DEFAULTS = {
     "photo_storage_limit_gib": 1,
     "save_videos": False,
     "save_motion": False,
+    "save_animals": False,
     "video_retention_days": 7,
     "video_storage_limit_gib": 1,
     "import_history": True,

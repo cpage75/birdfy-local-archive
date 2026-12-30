@@ -30,13 +30,59 @@ async def async_event_page(api, serial, progress):
     return events, cursor, len(rows)
 
 
-def is_bird(event):
-    """Accept identified birds and Birdfy's generic bird detection flag."""
+BIRD_MASK = 32  # labelMask bit: Birdfy saw a bird, named or not
+ANIMAL_MASK = 16  # labelMask bit: Birdfy saw another animal, such as a squirrel
+
+
+def _label_mask(event):
     try:
-        flagged = bool(int(event.raw.get("labelMask", 0)) & 32)
+        return int((getattr(event, "raw", None) or {}).get("labelMask") or 0)
     except (TypeError, ValueError):
-        flagged = False
-    return event.is_bird or flagged
+        return 0
+
+
+def animal_names(event):
+    """The animals Birdfy named in an event, most frequent first.
+
+    ha-birdfy 0.18 and later give them as event.animals; earlier versions only keep
+    Birdfy's labels, so they're read from those. A bare "Animal" is dropped when a
+    real name (such as "Squirrel") is there too.
+    """
+    names = getattr(event, "animals", None)
+    if isinstance(names, list) and names:
+        found = [name.strip() for name in names if isinstance(name, str) and name.strip()]
+    else:
+        counts = {}
+        labels = (getattr(event, "details", None) or {}).get("aiLabels")
+        for frame in labels.values() if isinstance(labels, dict) else ():
+            for group in frame if isinstance(frame, list) else ():
+                if not isinstance(group, dict) or group.get("name") != "animal":
+                    continue
+                for item in group.get("objects") or ():
+                    name = str(item.get("desc") or "").strip() if isinstance(item, dict) else ""
+                    if name:
+                        counts[name] = counts.get(name, 0) + 1
+        found = sorted(counts, key=lambda name: -counts[name])
+    unique = list(dict.fromkeys(found))
+    return [name for name in unique if name.casefold() != "animal"] or unique
+
+
+def is_bird(event):
+    """Accept identified birds and Birdfy's generic bird detection flag.
+
+    An event with only another animal (a squirrel, a dog) is not a bird visit, even on
+    ha-birdfy versions before 0.18 that still reported it as one.
+    """
+    if event.species or _label_mask(event) & BIRD_MASK:
+        return True
+    if _label_mask(event) & ANIMAL_MASK or animal_names(event):
+        return False
+    return bool(event.is_bird)
+
+
+def is_animal(event):
+    """Another animal, and no bird, was seen."""
+    return not is_bird(event) and bool(_label_mask(event) & ANIMAL_MASK or animal_names(event))
 
 
 def media_reference(event, story=None):

@@ -18,6 +18,7 @@ A Home Assistant companion integration for [ha-birdfy](https://github.com/adkuli
 - **Network storage.** Save to a NAS added in Home Assistant's storage settings. When you change the location, the files already saved can be moved there in the background, checked file by file.
 - **Nest boxes.** A Birdfy Nest's recordings count as visits, and its photos and clips (inside and outside camera) are saved like a feeder's, including recordings from earlier Stories.
 - **Motion events (optional).** Also save the photos and videos of events where Birdfy saw motion but identified no bird. They appear in the gallery under **Motion** and never count toward visit statistics.
+- **Animal visits (optional).** Also save the photos and videos of animals Birdfy recognizes, such as squirrels and dogs. They appear in the gallery under the animal's name and never count toward visit statistics.
 - **Your Collection.** Save favourite photos and videos from the gallery to keep them forever. The time and space limits never delete them.
 - **Delete saved media** from the settings when you want the space back, with your Collection kept unless you say otherwise.
 - **Dashboard cards.** Latest visitor, monthly recap, a species life list and a media gallery, all with visual editors. No YAML needed.
@@ -60,7 +61,7 @@ Edit a dashboard, choose **Add card**, and search for **Birdfy**:
 | **Birdfy Latest Visitor** | The latest photo, species, visit time and feeder battery. Small, medium or large; tap for full size. |
 | **Birdfy Monthly Recap** | Visits, species, active days and photos, today's activity, visits by time of day and a species breakdown, with new species highlighted. Choose today, yesterday, this week, this month, last month, all history, a past month or your Birdfy species collection. |
 | **Birdfy Life List** | Every species in your saved visits, with its visits and first and last sighting. Sort by newest species, in order seen (numbered from #1), recently seen, most visits or name. |
-| **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** in the species filter, and the card can hide them. Tap to view full size. Videos download completely before autoplay by default, with optional streaming. |
+| **Birdfy Media Gallery** | Photos, videos or both, filtered by month, date and species. Saved motion events are listed under **Motion** and animal visits under the animal's name in the species filter, and the card can hide either. Tap to view full size. Videos download completely before autoplay by default, with optional streaming. |
 
 <p>
   <img src="docs/latest-card.png" alt="Latest visitor card with a photo, species, visit time and battery" width="300">
@@ -100,6 +101,7 @@ media_type: both
 thumbnail_size: medium
 rows_per_page: 2
 show_motion: true
+show_animals: true
 video_playback: buffered
 ```
 
@@ -118,6 +120,7 @@ The recap, life list and gallery cards also accept `camera`, set to a camera ID 
 | Keep photos for | 7 days |
 | Maximum photo storage | 1 GB |
 | Save motion events | Off |
+| Save animal visits | Off |
 | Save videos | Off |
 | Video storage | Home Assistant local media |
 | Keep videos for | 7 days |
@@ -179,6 +182,7 @@ Include these in your backups. Home Assistant's backups include the media folder
 - **The history import** pages through your Birdfy event history in the background, and resumes after a restart.
 - **Downloads** are paced, newest first, with larger batches while an import is catching up. Once a space limit is full, only visits newer than the oldest saved file are downloaded, so nothing is downloaded just to be deleted; raising the limit fetches the others while Birdfy still serves them. Downloads stop when less than 2 GB of free space remains.
 - **Motion events.** With **Save motion events** on, events where Birdfy identified no bird are saved with their photos and videos, if photo or video saving is on, using the same retention and storage limits as visits. They are kept out of every visit, species and per-camera statistic; the archive sensor reports them separately as `motion_events`. Turning the setting on also reads the history import range once more to find past motion events; visits already saved are not duplicated. If Birdfy identifies a bird later, the event becomes a normal visit.
+- **Animal visits.** With **Save animal visits** on, events where Birdfy recognized another animal (a squirrel, a dog) and no bird are saved the same way, under the animal's name, and reported separately as `animal_visits`. They never count as visits, with any ha-birdfy version: before ha-birdfy 0.18 animals were reported as birds without a species, so the archive tells them apart by Birdfy's own animal flag. Visits saved earlier that were only an animal are moved out of the statistics when the archive starts. An event with both a bird and an animal stays a bird visit. Turning **Save motion events** or **Save animal visits** off stops downloading them, including any still waiting; files already saved stay until the limits remove them.
 - **Nest boxes** record Stories (a nesting season) instead of a visit list. Each recording becomes a visit, with a cover photo and a clip from each camera. Earlier recordings are imported story by story, within the history import range, and catching up reads the whole current story. Birdfy's links to these files play without a login, so they are never stored: the archive keeps only the story and recording IDs, and reads fresh links from the story when it downloads. Birdfy still lists some old recordings whose files are gone; those are given up after a few tries. Nest box support is new and hasn't been tested on a real nest box yet.
 - **Unfinished downloads.** Files are written under a temporary name and renamed once complete, so a restart or crash never leaves a broken photo or video. Anything a restart cut off is downloaded again in full, and the leftover temporary files are removed when Birdfy Local Archive starts.
 - **A history file that can't be read.** If `.storage/birdfy_archive.history` holds something unexpected (edited by hand, for example), the archive starts a new history and keeps a copy of the old file as `.storage/birdfy_archive.history.unreadable`, with a warning in the log, because Birdfy only keeps recent visits.
